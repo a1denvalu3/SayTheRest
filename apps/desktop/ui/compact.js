@@ -99,6 +99,7 @@ const visibilityReady=window.__TAURI__.event.listen('window-visibility',event=>{
   if(event.payload.label!=='player')return;
   visibilityChanged=true;visible=event.payload.visible;player.setVisible(visible);if(visible)refresh(true);
 });
+window.__SAYIT_APP_READY__=visibilityReady;
 window.__TAURI__.event.listen('service-event',event=>{
   resources.add(event.payload?.resource);
   if(pending||!visible)return;
