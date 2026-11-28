@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
 pub const MODEL_ARCHIVE_SHA256: &str =
-    "2f3b88823cbbb9bf0b2477ec8ae7b3fec417b3a87b6bb5f256dba66f2ad967cb";
+    "f4da7c7bd465f7b91e89191487fe90504396a51d6f0bcf94d0787633e2657293";
 
 #[derive(Debug, Deserialize)]
 pub struct VoiceAsset {
