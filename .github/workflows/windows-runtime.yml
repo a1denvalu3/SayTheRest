@@ -31,16 +31,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
           $archive = Join-Path $env:RUNNER_TEMP 'onnxruntime.zip'
-          Invoke-WebRequest 'https://github.com/microsoft/onnxruntime/releases/download/v1.24.2/onnxruntime-win-x64-1.24.2.zip' -OutFile $archive -TimeoutSec 180
+          Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.24.2/microsoft.ml.onnxruntime.1.24.2.nupkg' -OutFile $archive -TimeoutSec 180
           $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($digest -ne '8e3e9c826375352e29cb2614fe44f3d7a4b0ff7b8028ad7a456af9d949a7e8b0') { throw 'Native runtime digest mismatch' }
+          if ($digest -ne '782564d3d68e87269ea1812cc94710ad06fe014faf093f01a6f89d0bd58719d3') { throw 'Native runtime digest mismatch' }
           $unpacked = Join-Path $env:RUNNER_TEMP 'native-runtime-source'
           Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
           # A path with spaces and non-ASCII characters is intentional.
           $stage = Join-Path $env:RUNNER_TEMP 'sayIt runtime prueba 语音'
           $libraryDirectory = Join-Path $stage 'runtime/native/lib'
           New-Item -Path $libraryDirectory -ItemType Directory -Force | Out-Null
-          Copy-Item (Join-Path $unpacked 'onnxruntime-win-x64-1.24.2/lib/*.dll') $libraryDirectory
+          Copy-Item (Join-Path $unpacked 'runtimes/win-x64/native/*.dll') $libraryDirectory
           $runtime = Join-Path $libraryDirectory 'onnxruntime.dll'
           $probe = Join-Path $stage 'sayit-crt-probe.exe'
           $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'

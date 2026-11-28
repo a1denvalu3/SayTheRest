@@ -259,7 +259,9 @@ fn build_decoder_session(
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .with_flush_to_zero()
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        if let Some(affinity) = CpuTopology::ort_intra_affinity(decoder_cpus, dec_threads) {
+        if cfg!(target_os = "linux")
+            && let Some(affinity) = CpuTopology::ort_intra_affinity(decoder_cpus, dec_threads)
+        {
             builder = builder
                 .with_config_entry("session.intra_op_thread_affinities", affinity)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -323,7 +325,9 @@ fn init_environment(runtime: &Path, gpu: bool, threads: usize, gen_cpus: &[usize
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .with_flush_to_zero()
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        if let Some(affinity) = CpuTopology::ort_intra_affinity(gen_cpus, threads) {
+        if cfg!(target_os = "linux")
+            && let Some(affinity) = CpuTopology::ort_intra_affinity(gen_cpus, threads)
+        {
             pool = pool
                 .with_intra_affinity(affinity)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
