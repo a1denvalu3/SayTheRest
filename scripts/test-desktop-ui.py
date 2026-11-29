@@ -67,7 +67,14 @@ def main():
         (root/'invalid.safetensors').write_bytes(b'invalid exported voice')
         script=args.script or repo/'scripts/desktop-ui-smoke.js'
         driver=root/'driver.js'
-        driver.write_text('window.__SAYIT_UI_FIXTURE__='+json.dumps(fixture)+';\n'+script.read_text())
+        driver.write_text(
+            'window.__SAYIT_UI_FIXTURE__='+json.dumps(fixture)+';\n'
+            '(async()=>{\n'
+            'if(window.__SAYIT_APP_READY__)await window.__SAYIT_APP_READY__;\n'
+            +script.read_text(encoding='utf-8')
+            +'\n})();\n',
+            encoding='utf-8',
+        )
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
         env=dict(os.environ,XDG_STATE_HOME=str(root/'state'),XDG_CONFIG_HOME=str(root/'config'),XDG_CACHE_HOME=str(root/'cache'),
@@ -102,7 +109,7 @@ def main():
                 desktop=subprocess.Popen([str(binaries/('sayit-desktop'+suffix))],env=env,stdout=desktop_log,stderr=subprocess.STDOUT)
                 desktop.wait(timeout=args.timeout)
                 assert (root/'result.json').exists(),'native UI did not return an acceptance result'
-                result=json.loads((root/'result.json').read_text())
+                result=json.loads((root/'result.json').read_text(encoding='utf-8'))
                 print(json.dumps(result,indent=2))
                 assert result.get('passed'),result.get('error')
                 assert desktop.returncode==0,'desktop exited with a failure'
@@ -114,7 +121,7 @@ def main():
                 if service.poll() is None:
                     try:
                         request=urllib.request.Request(f'http://127.0.0.1:{port}/v1/playback/stop',data=b'{}',
-                            headers={'Authorization':'Bearer '+(data/'api-token').read_text().strip(),'Content-Type':'application/json'})
+                            headers={'Authorization':'Bearer '+(data/'api-token').read_text(encoding='utf-8').strip(),'Content-Type':'application/json'})
                         with urllib.request.urlopen(request,timeout=2):pass
                     except (OSError,ValueError):pass
                 for process in [desktop,service]:

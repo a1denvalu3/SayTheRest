@@ -1,6 +1,5 @@
 //! Pinned native runtime/model assets. Downloading them never installs Python.
 use anyhow::{Context, Result, bail, ensure};
-use flate2::read::GzDecoder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -128,7 +127,7 @@ impl NativeRuntimeManager {
                 return Ok(library);
             }
         }
-        let (asset, digest, size) = runtime_asset(cuda)?;
+        let pkg = runtime_package(cuda)?;
         fs::create_dir_all(&self.root)?;
         let lock = File::options()
             .create(true)
@@ -142,21 +141,19 @@ impl NativeRuntimeManager {
         let library = runtime_library(&destination);
         if library.is_file()
             && fs::read_to_string(destination.join("installed"))
-                .is_ok_and(|installed| installed == digest)
+                .is_ok_and(|installed| installed == pkg.sha256 || installed == pkg.legacy_sha256)
         {
             if cuda {
                 self.install_cuda_libraries(&destination)?;
             }
             return Ok(library);
         }
-        let archive = self.root.join(asset);
+        let archive = self.root.join(pkg.filename);
         let pinned = Asset {
-            path: asset.into(),
-            url: format!(
-                "https://github.com/microsoft/onnxruntime/releases/download/v{VERSION}/{asset}"
-            ),
-            sha256: digest.into(),
-            size,
+            path: pkg.filename.into(),
+            url: pkg.url.into(),
+            sha256: pkg.sha256.into(),
+            size: pkg.size,
         };
         eprintln!(
             "Preparing native ONNX Runtime {VERSION} ({})",
@@ -168,25 +165,16 @@ impl NativeRuntimeManager {
             fs::remove_dir_all(&staging)?;
         }
         fs::create_dir_all(&staging)?;
-        if asset.ends_with(".zip") {
-            zip::ZipArchive::new(File::open(&archive)?)?.extract(&staging)?;
-        } else {
-            tar::Archive::new(GzDecoder::new(File::open(&archive)?)).unpack(&staging)?;
-        }
-        let source = fs::read_dir(&staging)?
-            .next()
-            .context("empty native runtime archive")??
-            .path();
+        extract_nuget_runtime(&archive, pkg.native_prefix, &staging)?;
         ensure!(
-            runtime_library(&source).is_file(),
+            runtime_library(&staging).is_file(),
             "runtime archive is missing its library"
         );
         if destination.exists() {
             fs::remove_dir_all(&destination)?;
         }
-        fs::rename(source, &destination)?;
-        fs::remove_dir_all(staging)?;
-        fs::write(destination.join("installed"), digest)?;
+        fs::rename(&staging, &destination)?;
+        fs::write(destination.join("installed"), pkg.sha256)?;
         let _ = fs::remove_file(archive);
         if cuda {
             self.install_cuda_libraries(&destination)?;
@@ -248,28 +236,107 @@ pub fn runtime_library(root: &Path) -> PathBuf {
     })
 }
 
-fn runtime_asset(cuda: bool) -> Result<(&'static str, &'static str, u64)> {
+struct RuntimePackage {
+    filename: &'static str,
+    url: &'static str,
+    sha256: &'static str,
+    legacy_sha256: &'static str,
+    size: u64,
+    native_prefix: &'static str,
+}
+
+fn extract_nuget_runtime(archive: &Path, native_prefix: &str, destination: &Path) -> Result<()> {
+    let lib_dir = destination.join("lib");
+    fs::create_dir_all(&lib_dir)?;
+    let mut zip = zip::ZipArchive::new(File::open(archive)?)?;
+    for index in 0..zip.len() {
+        let mut entry = zip.by_index(index)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let entry_name = entry.name().to_owned();
+        if entry_name == "LICENSE" || entry_name == "ThirdPartyNotices.txt" {
+            let mut output = File::create(destination.join(&entry_name))?;
+            std::io::copy(&mut entry, &mut output)?;
+            continue;
+        }
+        let Some(relative) = entry_name.strip_prefix(native_prefix) else {
+            continue;
+        };
+        if relative.contains('/') || relative.contains('\\') {
+            continue;
+        }
+        let is_lib = if cfg!(windows) {
+            relative.ends_with(".dll")
+        } else {
+            relative.ends_with(".so")
+        };
+        if !is_lib {
+            continue;
+        }
+        let target_name = if !cfg!(windows) && relative == "libonnxruntime.so" {
+            format!("libonnxruntime.so.{VERSION}")
+        } else {
+            relative.to_owned()
+        };
+        let target = lib_dir.join(&target_name);
+        let mut output = File::create(&target)?;
+        std::io::copy(&mut entry, &mut output)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        let versioned = format!("libonnxruntime.so.{VERSION}");
+        if lib_dir.join(&versioned).is_file() {
+            let soname = lib_dir.join("libonnxruntime.so.1");
+            let unversioned = lib_dir.join("libonnxruntime.so");
+            let _ = fs::remove_file(&soname);
+            let _ = fs::remove_file(&unversioned);
+            std::os::unix::fs::symlink(&versioned, &soname)?;
+            std::os::unix::fs::symlink("libonnxruntime.so.1", &unversioned)?;
+        }
+    }
+    Ok(())
+}
+
+fn runtime_package(cuda: bool) -> Result<RuntimePackage> {
     match (std::env::consts::OS, std::env::consts::ARCH, cuda) {
-        ("linux", "x86_64", false) => Ok((
-            "onnxruntime-linux-x64-1.24.2.tgz",
-            "43725474ba5663642e17684717946693850e2005efbd724ac72da278fead25e6",
-            8123282,
-        )),
-        ("linux", "x86_64", true) => Ok((
-            "onnxruntime-linux-x64-gpu-1.24.2.tgz",
-            "bcb42da041f42192e5579de175f7410313c114740a611e230afe9d79be65cc49",
-            205369881,
-        )),
-        ("windows", "x86_64", false) => Ok((
-            "onnxruntime-win-x64-1.24.2.zip",
-            "8e3e9c826375352e29cb2614fe44f3d7a4b0ff7b8028ad7a456af9d949a7e8b0",
-            74075355,
-        )),
-        ("windows", "x86_64", true) => Ok((
-            "onnxruntime-win-x64-gpu-1.24.2.zip",
-            "4152b67ea67405cf642fdc484a4e24fb1d9bfda7a78dfd5f756c73812a40bdcd",
-            280855316,
-        )),
+        ("linux", "x86_64", false) => Ok(RuntimePackage {
+            filename: "microsoft.ml.onnxruntime.1.24.2.nupkg",
+            url: "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.24.2/microsoft.ml.onnxruntime.1.24.2.nupkg",
+            sha256: "782564d3d68e87269ea1812cc94710ad06fe014faf093f01a6f89d0bd58719d3",
+            legacy_sha256: "43725474ba5663642e17684717946693850e2005efbd724ac72da278fead25e6",
+            size: 124_756_536,
+            native_prefix: "runtimes/linux-x64/native/",
+        }),
+        ("linux", "x86_64", true) => Ok(RuntimePackage {
+            filename: "microsoft.ml.onnxruntime.gpu.linux.1.24.2.nupkg",
+            url: "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.linux/1.24.2/microsoft.ml.onnxruntime.gpu.linux.1.24.2.nupkg",
+            sha256: "10b07b97e28c931f1c566c4ec6b21aa1e5e4ada96dbfb05aa7e78971f8d1d7ea",
+            legacy_sha256: "bcb42da041f42192e5579de175f7410313c114740a611e230afe9d79be65cc49",
+            size: 205_481_009,
+            native_prefix: "runtimes/linux-x64/native/",
+        }),
+        ("windows", "x86_64", false) => Ok(RuntimePackage {
+            filename: "microsoft.ml.onnxruntime.1.24.2.nupkg",
+            url: "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.24.2/microsoft.ml.onnxruntime.1.24.2.nupkg",
+            sha256: "782564d3d68e87269ea1812cc94710ad06fe014faf093f01a6f89d0bd58719d3",
+            legacy_sha256: "8e3e9c826375352e29cb2614fe44f3d7a4b0ff7b8028ad7a456af9d949a7e8b0",
+            size: 124_756_536,
+            native_prefix: "runtimes/win-x64/native/",
+        }),
+        ("windows", "x86_64", true) => Ok(RuntimePackage {
+            filename: "microsoft.ml.onnxruntime.gpu.windows.1.24.2.nupkg",
+            url: "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.windows/1.24.2/microsoft.ml.onnxruntime.gpu.windows.1.24.2.nupkg",
+            sha256: "fa60fb517de7dd47e0b61bf0e52942bf4a6503bb8f74855f9c18a247d4b6f740",
+            legacy_sha256: "4152b67ea67405cf642fdc484a4e24fb1d9bfda7a78dfd5f756c73812a40bdcd",
+            size: 172_397_093,
+            native_prefix: "runtimes/win-x64/native/",
+        }),
         _ => bail!("native Qwen currently supports Linux/Windows x86-64"),
     }
 }
@@ -317,5 +384,68 @@ mod tests {
         fs::write(&path, b"wrong").unwrap();
         assert!(download(&asset, &path, &AtomicBool::new(false), |_| {}).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"wrong");
+    }
+
+    #[test]
+    fn extract_nuget_runtime_stages_native_libraries_and_notices() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("mock.nupkg");
+        {
+            let file = File::create(&archive_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("LICENSE", opts).unwrap();
+            zip.write_all(b"MIT").unwrap();
+            zip.start_file("ThirdPartyNotices.txt", opts).unwrap();
+            zip.write_all(b"notices").unwrap();
+            let (prefix, main_lib, shared_lib) = if cfg!(windows) {
+                (
+                    "runtimes/win-x64/native/",
+                    "onnxruntime.dll",
+                    "onnxruntime_providers_shared.dll",
+                )
+            } else {
+                (
+                    "runtimes/linux-x64/native/",
+                    "libonnxruntime.so",
+                    "libonnxruntime_providers_shared.so",
+                )
+            };
+            zip.start_file(format!("{prefix}{main_lib}"), opts).unwrap();
+            zip.write_all(b"ort-main").unwrap();
+            zip.start_file(format!("{prefix}{shared_lib}"), opts)
+                .unwrap();
+            zip.write_all(b"ort-shared").unwrap();
+            zip.start_file("runtimes/osx-arm64/native/libonnxruntime.dylib", opts)
+                .unwrap();
+            zip.write_all(b"ignore-other-os").unwrap();
+            zip.finish().unwrap();
+        }
+        let dest = dir.path().join("staged");
+        let prefix = if cfg!(windows) {
+            "runtimes/win-x64/native/"
+        } else {
+            "runtimes/linux-x64/native/"
+        };
+        extract_nuget_runtime(&archive_path, prefix, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("LICENSE")).unwrap(), b"MIT");
+        assert_eq!(
+            fs::read(dest.join("ThirdPartyNotices.txt")).unwrap(),
+            b"notices"
+        );
+        assert_eq!(fs::read(runtime_library(&dest)).unwrap(), b"ort-main");
+        #[cfg(unix)]
+        {
+            assert!(dest.join("lib/libonnxruntime.so.1").is_symlink());
+            assert!(dest.join("lib/libonnxruntime.so").is_symlink());
+            assert!(dest.join("lib/libonnxruntime_providers_shared.so").is_file());
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                dest.join("lib/onnxruntime_providers_shared.dll")
+                    .is_file()
+            );
+        }
     }
 }

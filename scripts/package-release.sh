@@ -59,32 +59,51 @@ cp "$ROOT_DIR/runtime/qwen-runtime/pyproject.toml" \
 rm "$ARCHIVE"
 
 # The native worker uses its own pinned runtime, isolated from sherpa's library ABI.
-case "$TARGET" in
-  *windows*)
-    NATIVE_ASSET=onnxruntime-win-x64-1.24.2.zip
-    NATIVE_SHA256=8e3e9c826375352e29cb2614fe44f3d7a4b0ff7b8028ad7a456af9d949a7e8b0
-    ;;
-  *)
-    NATIVE_ASSET=onnxruntime-linux-x64-1.24.2.tgz
-    NATIVE_SHA256=43725474ba5663642e17684717946693850e2005efbd724ac72da278fead25e6
-    ;;
-esac
+# Official Microsoft NuGet package (byte-for-byte identical 1.24.2 native libraries).
+NATIVE_VERSION=1.24.2
+NATIVE_ASSET="microsoft.ml.onnxruntime.${NATIVE_VERSION}.nupkg"
+NATIVE_SHA256=782564d3d68e87269ea1812cc94710ad06fe014faf093f01a6f89d0bd58719d3
 NATIVE_ARCHIVE="$ROOT_DIR/dist/$NATIVE_ASSET"
-mkdir -p "$STAGE/runtime/native"
+NATIVE_EXTRACT="$ROOT_DIR/dist/native-runtime-extract"
+rm -rf "$NATIVE_EXTRACT"
+mkdir -p "$STAGE/runtime/native/lib"
 curl --fail --location --retry 3 \
-  "https://github.com/microsoft/onnxruntime/releases/download/v1.24.2/$NATIVE_ASSET" \
+  "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${NATIVE_VERSION}/${NATIVE_ASSET}" \
   --output "$NATIVE_ARCHIVE"
 verify_sha256 "$NATIVE_SHA256" "$NATIVE_ARCHIVE"
 if [[ "$TARGET" == *windows* ]]; then
-  NATIVE_EXTRACT="$ROOT_DIR/dist/native-runtime-extract"
-  rm -rf "$NATIVE_EXTRACT"
   7z x -y "$NATIVE_ARCHIVE" "-o$NATIVE_EXTRACT" >/dev/null
-  cp -a "$NATIVE_EXTRACT/onnxruntime-win-x64-1.24.2/." "$STAGE/runtime/native/"
-  rm -rf "$NATIVE_EXTRACT"
+  cp -a "$NATIVE_EXTRACT/runtimes/win-x64/native/"*.dll "$STAGE/runtime/native/lib/"
+  cp "$NATIVE_EXTRACT/LICENSE" "$NATIVE_EXTRACT/ThirdPartyNotices.txt" "$STAGE/runtime/native/"
 else
-  tar -xzf "$NATIVE_ARCHIVE" -C "$STAGE/runtime/native" --strip-components=1
+  python3 - "$NATIVE_ARCHIVE" "$STAGE/runtime/native" "$NATIVE_VERSION" <<'PY'
+import os, shutil, sys, zipfile
+from pathlib import Path
+
+archive, dest_str, version = sys.argv[1], sys.argv[2], sys.argv[3]
+dest = Path(dest_str)
+lib_dir = dest / "lib"
+lib_dir.mkdir(parents=True, exist_ok=True)
+prefix = "runtimes/linux-x64/native/"
+with zipfile.ZipFile(archive) as zf:
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        if info.filename in ("LICENSE", "ThirdPartyNotices.txt"):
+            with zf.open(info) as src, (dest / info.filename).open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+        elif info.filename.startswith(prefix) and info.filename.endswith(".so"):
+            name = Path(info.filename).name
+            target_name = f"libonnxruntime.so.{version}" if name == "libonnxruntime.so" else name
+            target = lib_dir / target_name
+            with zf.open(info) as src, target.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            os.chmod(target, 0o755)
+os.symlink(f"libonnxruntime.so.{version}", lib_dir / "libonnxruntime.so.1")
+os.symlink("libonnxruntime.so.1", lib_dir / "libonnxruntime.so")
+PY
 fi
-rm "$NATIVE_ARCHIVE"
+rm -rf "$NATIVE_EXTRACT" "$NATIVE_ARCHIVE"
 cp "$ROOT_DIR/crates/core/data/QWEN-ONNX-NOTICE.txt" "$ROOT_DIR/crates/core/data/Apache-2.0.txt" "$STAGE/"
 cp "$ROOT_DIR/crates/service/vendor/sonic/README.md" "$STAGE/SONIC-NOTICE.txt"
 cp "$ROOT_DIR/crates/service/vendor/sonic/LICENSE" "$STAGE/SONIC-LICENSE.txt"

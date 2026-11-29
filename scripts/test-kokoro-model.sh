@@ -12,7 +12,7 @@ if [[ -z ${SAYIT_KOKORO_TEST_MODEL:-} ]]; then
   curl --fail --location --retry 3 --connect-timeout 30 --max-time 300 \
     https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2 \
     --output "$archive"
-  printf '%s  %s\n' a1e94694776049035c4f2c6529f003aaece993c76aae9a78995831c3c4dcafc6 "$archive" | sha256sum --check
+  printf '%s  %s\n' 259c9c8bc906d6078e4e0570421885dabb68b539c2f970fcbb890a58eeaf3e9c "$archive" | sha256sum --check
   tar -xjf "$archive" -C "$TEST_ROOT"
 fi
 case "$TARGET" in
