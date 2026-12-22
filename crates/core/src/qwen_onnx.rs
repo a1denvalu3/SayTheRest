@@ -3,6 +3,7 @@
 //! No Python code or remote tokenizer code is executed by this module.
 
 use crate::{
+    WorkerErrorKind,
     cpu_topology::{self, CpuTopology},
     qwen_code_predictor::FastCodePredictor,
 };
@@ -39,6 +40,29 @@ use tokenizers::{
 const SAMPLE_RATE: usize = 24_000;
 const GROUPS: usize = 16;
 const DECODE_FRAMES: usize = 25;
+
+#[derive(Debug)]
+pub struct NativeSynthesisError {
+    pub kind: WorkerErrorKind,
+    pub message: String,
+}
+
+impl NativeSynthesisError {
+    pub fn new(kind: WorkerErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for NativeSynthesisError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NativeSynthesisError {}
 
 #[derive(Clone, Deserialize)]
 pub struct NativeRequest {
@@ -729,17 +753,27 @@ impl NativeQwenPipeline {
         let ids = self.tokenize(&format!(
             "<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
         ))?;
-        ensure!(ids.len() >= 9, "text is too short to tokenize");
+        if ids.len() < 9 {
+            return Err(NativeSynthesisError::new(
+                WorkerErrorKind::InvalidRequest,
+                "text is too short to tokenize",
+            )
+            .into());
+        }
         let h = self.hidden;
-        let language = crate::language::qwen_language(&request.language)?
+        let language = crate::language::qwen_language(&request.language)
+            .map_err(|e| NativeSynthesisError::new(WorkerErrorKind::InvalidRequest, format!("{e:#}")))?
             .name
             .to_lowercase();
         let language_id =
             self.config["talker_config"]["codec_language_id"][language.as_str()].as_i64();
-        ensure!(
-            language == "auto" || language_id.is_some(),
-            "native model has no token for the selected language"
-        );
+        if !(language == "auto" || language_id.is_some()) {
+            return Err(NativeSynthesisError::new(
+                WorkerErrorKind::InvalidRequest,
+                "native model has no token for the selected language",
+            )
+            .into());
+        }
         let prefix = if let Some(id) = language_id {
             vec![
                 self.id("codec_think_id")?,
@@ -773,7 +807,13 @@ impl NativeQwenPipeline {
             // codec frames. Reference: Qwen3TTS.prepareGenerationInputs in
             // Blaizzy/mlx-audio-swift at 624fd5410b2fc8ea06f955500c9ac078e405261f.
             let body = embed(&mut self.text_embed, "text_ids", &ids[3..ids.len() - 5])?;
-            ensure!(body.len() >= h, "text has no generation tokens");
+            if body.len() < h {
+                return Err(NativeSynthesisError::new(
+                    WorkerErrorKind::InvalidRequest,
+                    "text has no generation tokens",
+                )
+                .into());
+            }
             prompt.extend(add(&body[..h], &codec[codec.len() - h..])?);
             let mut trailing = body[h..].to_vec();
             trailing.extend_from_slice(&self.cached_embeddings.eos);
@@ -786,7 +826,13 @@ impl NativeQwenPipeline {
             .filter(|text| !text.trim().is_empty());
         if let Some(transcript) = icl {
             let ids = self.tokenize(&format!("<|im_start|>assistant\n{transcript}<|im_end|>\n"))?;
-            ensure!(ids.len() >= 5, "invalid reference transcript");
+            if ids.len() < 5 {
+                return Err(NativeSynthesisError::new(
+                    WorkerErrorKind::InvalidRequest,
+                    "invalid reference transcript",
+                )
+                .into());
+            }
             body_ids.extend_from_slice(&ids[3..ids.len() - 2]);
         }
         body_ids.extend_from_slice(&ids[3..ids.len() - 5]);
@@ -941,7 +987,13 @@ impl NativeQwenPipeline {
                 &mut self.sample_weights,
             )?;
             if code0 == eos {
-                ensure!(generated_frames > 0, "Qwen produced no speech");
+                if generated_frames == 0 {
+                    return Err(NativeSynthesisError::new(
+                        WorkerErrorKind::EmptySpeech,
+                        "Qwen produced no speech",
+                    )
+                    .into());
+                }
                 if !pending_codes.is_empty() {
                     match &mut self.decoder {
                         DecoderBackend::Pipelined(worker) => {
@@ -1050,7 +1102,11 @@ impl NativeQwenPipeline {
                 eprintln!("Native Qwen: {} audio frames", step + 1);
             }
         }
-        bail!("Qwen reached its generation limit before finishing; use a shorter text chunk")
+        Err(NativeSynthesisError::new(
+            WorkerErrorKind::GenerationLimit,
+            "Qwen reached its generation limit before finishing; use a shorter text chunk",
+        )
+        .into())
     }
 
     pub fn synthesize(&mut self, request: &NativeRequest) -> Result<()> {
@@ -1062,20 +1118,37 @@ impl NativeQwenPipeline {
         request: &NativeRequest,
         sink: &mut crate::AudioSink<'_>,
     ) -> Result<()> {
-        ensure!(!request.text.trim().is_empty(), "text must not be empty");
-        crate::language::qwen_language(&request.language)?;
-        request.sampling.validate()?;
-        ensure!(
-            (1..=2048).contains(&request.max_new_tokens),
-            "generation limit must be between 1 and 2048"
-        );
-        ensure!(
-            request
-                .reference_text
-                .as_ref()
-                .is_none_or(|text| text.chars().count() <= 2000),
-            "reference transcript exceeds 2000 characters"
-        );
+        if request.text.trim().is_empty() {
+            return Err(NativeSynthesisError::new(
+                WorkerErrorKind::InvalidRequest,
+                "text must not be empty",
+            )
+            .into());
+        }
+        crate::language::qwen_language(&request.language).map_err(|e| {
+            NativeSynthesisError::new(WorkerErrorKind::InvalidRequest, format!("{e:#}"))
+        })?;
+        request.sampling.validate().map_err(|e| {
+            NativeSynthesisError::new(WorkerErrorKind::InvalidRequest, format!("{e:#}"))
+        })?;
+        if !(1..=2048).contains(&request.max_new_tokens) {
+            return Err(NativeSynthesisError::new(
+                WorkerErrorKind::InvalidRequest,
+                "generation limit must be between 1 and 2048",
+            )
+            .into());
+        }
+        if !request
+            .reference_text
+            .as_ref()
+            .is_none_or(|text| text.chars().count() <= 2000)
+        {
+            return Err(NativeSynthesisError::new(
+                WorkerErrorKind::InvalidRequest,
+                "reference transcript exceeds 2000 characters",
+            )
+            .into());
+        }
         // Pin the caller thread to the primary performance core for the
         // duration of synthesis so it does not compete with ORT / predictor
         // worker threads pinned to gen_cpus[1..].

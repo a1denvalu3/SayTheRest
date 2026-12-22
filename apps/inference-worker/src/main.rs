@@ -1,9 +1,9 @@
 use anyhow::Result;
 use clap::Parser;
 use sayit_core::{
-    EngineConfig, ResidentSherpaEngine, SynthesisRequest,
+    EngineConfig, ResidentSherpaEngine, SynthesisRequest, WorkerErrorKind,
     pcm_codec::{FORMAT_PCM_F32LE_B64, write_audio_event},
-    qwen_onnx::{NativeQwenPipeline, NativeRequest},
+    qwen_onnx::{NativeQwenPipeline, NativeRequest, NativeSynthesisError},
 };
 use std::{
     io::{self, BufRead, BufWriter, Write},
@@ -72,14 +72,34 @@ fn main() -> Result<()> {
                     Ok(())
                 })
             });
-        let response = match result {
-            Ok(()) => serde_json::json!({"ok": true}),
-            Err(error) => serde_json::json!({"ok": false, "error": format!("{error:#}")}),
-        };
+        let response = synthesis_response(result);
         writeln!(output, "{response}")?;
         output.flush()?;
     }
     Ok(())
+}
+
+fn synthesis_response(result: Result<()>) -> serde_json::Value {
+    match result {
+        Ok(()) => serde_json::json!({"ok": true}),
+        Err(error) => {
+            let kind = error
+                .downcast_ref::<NativeSynthesisError>()
+                .map(|err| err.kind)
+                .unwrap_or_else(|| {
+                    if error.is::<serde_json::Error>() {
+                        WorkerErrorKind::InvalidRequest
+                    } else {
+                        WorkerErrorKind::Runtime
+                    }
+                });
+            serde_json::json!({
+                "ok": false,
+                "error": format!("{error:#}"),
+                "error_kind": kind,
+            })
+        }
+    }
 }
 
 fn run_sherpa(config: EngineConfig) -> Result<()> {
@@ -124,10 +144,7 @@ fn run_sherpa(config: EngineConfig) -> Result<()> {
                 },
             )
         })();
-        let response = match result {
-            Ok(()) => serde_json::json!({"ok": true}),
-            Err(error) => serde_json::json!({"ok": false, "error": format!("{error:#}")}),
-        };
+        let response = synthesis_response(result);
         writeln!(output, "{response}")?;
         output.flush()?;
     }

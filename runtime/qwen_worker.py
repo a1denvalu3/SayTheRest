@@ -394,6 +394,7 @@ def main() -> int:
                     {
                         "ok": False,
                         "error": str(error),
+                        "error_kind": "invalid_request" if isinstance(error, ValueError) else "runtime",
                         "trace": traceback.format_exc(limit=3),
                     }
                 ),
