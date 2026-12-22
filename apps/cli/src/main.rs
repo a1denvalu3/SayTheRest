@@ -4,14 +4,24 @@ use reqwest::blocking::Client;
 use sayit_core::{
     BenchmarkRunner, EngineConfig, InferenceRuntime, ManagedEngine, SynthesisRequest, TtsEngine,
 };
-use sayit_protocol::{QueuePolicy, SpeechSource, SpeechSubmission};
-use std::{
-    io::{self, Read},
-    path::{Path, PathBuf},
-    sync::OnceLock,
+use sayit_protocol::{
+    JobState, QueuePolicy, SpeechJob, SpeechSource, SpeechSubmission, VoiceProfile,
+    VoiceSynthesisMode,
 };
+use std::{
+    fs::OpenOptions,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use uuid::Uuid;
 
 static API_TOKEN: OnceLock<String> = OnceLock::new();
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Parser)]
 #[command(version, about = "Private, local text-to-speech for Linux and Windows")]
@@ -29,17 +39,49 @@ struct Cli {
 enum Command {
     /// Speak text through the persistent background service.
     Speak {
-        text: Option<String>,
+        /// Text to read aloud. Reads UTF-8 from standard input when omitted.
+        text: Vec<String>,
+        /// Model identifier override for this request.
         #[arg(long)]
-        voice_profile_id: Option<uuid::Uuid>,
+        model: Option<String>,
+        /// Language code override for models supporting language selection.
+        #[arg(long)]
+        language: Option<String>,
+        /// Built-in preset voice identifier for this request.
+        #[arg(long)]
+        voice: Option<String>,
+        /// Saved voice profile UUID or exact profile name.
+        #[arg(long, alias = "voice-profile-id")]
+        voice_profile: Option<String>,
+        /// Generate a fresh random voice for every paragraph (supported models only).
+        #[arg(long)]
+        random_voice_per_paragraph: bool,
         #[arg(long, value_enum, default_value_t = CliQueuePolicy::Replace)]
         queue: CliQueuePolicy,
-        /// Confirm processing when text exceeds the configured long-text threshold.
+        /// Allow submissions above the configured long-text confirmation threshold.
+        #[arg(long, alias = "confirm-long-text")]
+        allow_long_text: bool,
+        /// Playback speed only (0.5 to 3.0); does not change saved audio.
         #[arg(long)]
-        confirm_long_text: bool,
+        rate: Option<f64>,
         /// Native generation pace (0.75, 0.9, 1, 1.1, 1.25, or 1.5).
         #[arg(long)]
         pace: Option<f64>,
+        /// Save generated speech to a new WAV file (waits until saved; never overwrites).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Pitch-preserving speed baked into the exported WAV only (0.5 to 3.0; requires --output).
+        #[arg(long)]
+        export_rate: Option<f64>,
+        /// Generate speech silently without playback (requires --output).
+        #[arg(long)]
+        no_play: bool,
+        /// Return as soon as the job is accepted without waiting for completion.
+        #[arg(long)]
+        detach: bool,
+        /// Write machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
     /// Show service and playback state.
     Status,
@@ -194,34 +236,34 @@ enum VoiceAction {
         id: String,
     },
     Preview {
-        id: uuid::Uuid,
+        id: Uuid,
     },
     Rename {
-        id: uuid::Uuid,
+        id: Uuid,
         name: String,
     },
     /// Add or correct the transcript of an existing voice's reference audio.
     Transcript {
-        id: uuid::Uuid,
+        id: Uuid,
         reference_text: String,
     },
     Tune {
-        id: uuid::Uuid,
+        id: Uuid,
         #[arg(value_parser = clap::value_parser!(u32).range(3..=8))]
         refinement_steps: u32,
     },
     Remove {
-        id: uuid::Uuid,
+        id: Uuid,
     },
 }
 
 #[derive(Subcommand)]
 enum HistoryAction {
-    Replay { id: uuid::Uuid },
-    Regenerate { id: uuid::Uuid },
-    Pin { id: uuid::Uuid },
-    Unpin { id: uuid::Uuid },
-    Remove { id: uuid::Uuid },
+    Replay { id: Uuid },
+    Regenerate { id: Uuid },
+    Pin { id: Uuid },
+    Unpin { id: Uuid },
+    Remove { id: Uuid },
 }
 
 #[derive(Subcommand)]
@@ -236,6 +278,147 @@ impl From<CliQueuePolicy> for QueuePolicy {
             CliQueuePolicy::Replace => Self::Replace,
             CliQueuePolicy::Append => Self::Append,
             CliQueuePolicy::Interrupt => Self::Interrupt,
+        }
+    }
+}
+
+fn validate_rate(flag: &str, rate: f64) -> Result<()> {
+    if !rate.is_finite() || !(0.5..=3.0).contains(&rate) {
+        bail!("{flag} must be between 0.5 and 3.0");
+    }
+    Ok(())
+}
+
+fn validate_export_destination(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        bail!("--output path must not be empty");
+    }
+    if path.exists() {
+        bail!(
+            "output file already exists and will not be overwritten: {}",
+            path.display()
+        );
+    }
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        bail!(
+            "output directory does not exist: {}",
+            parent.display()
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_speak_options(
+    voice: Option<&str>,
+    voice_profile: Option<&str>,
+    random_voice_per_paragraph: bool,
+    rate: Option<f64>,
+    output: Option<&Path>,
+    export_rate: Option<f64>,
+    no_play: bool,
+    detach: bool,
+) -> Result<()> {
+    let selection_count = usize::from(voice.is_some())
+        + usize::from(voice_profile.is_some())
+        + usize::from(random_voice_per_paragraph);
+    if selection_count > 1 {
+        bail!("use only one of --voice, --voice-profile, or --random-voice-per-paragraph");
+    }
+    if let Some(rate) = rate {
+        validate_rate("--rate", rate)?;
+    }
+    if let Some(export_rate) = export_rate {
+        validate_rate("--export-rate", export_rate)?;
+    }
+    if output.is_none() && (export_rate.is_some() || no_play) {
+        bail!("--export-rate and --no-play require --output");
+    }
+    if output.is_some() && detach {
+        bail!("--output cannot be combined with --detach; saving waits for generation");
+    }
+    if let Some(path) = output {
+        validate_export_destination(path)?;
+    }
+    Ok(())
+}
+
+fn resolve_voice_profile_from_list(
+    identifier: &str,
+    requested_model: Option<&str>,
+    active_model: Option<&str>,
+    profiles: &[VoiceProfile],
+) -> Result<(Uuid, Option<String>)> {
+    let trimmed = identifier.trim();
+    if trimmed.is_empty() {
+        bail!("--voice-profile must not be empty");
+    }
+    if let Ok(uuid) = Uuid::parse_str(trimmed) {
+        let model_id = profiles
+            .iter()
+            .find(|p| p.id == uuid)
+            .map(|p| p.model_id.clone());
+        return Ok((uuid, requested_model.map(str::to_owned).or(model_id)));
+    }
+    let matches: Vec<&VoiceProfile> = profiles
+        .iter()
+        .filter(|profile| profile.name.trim() == trimmed)
+        .filter(|profile| requested_model.is_none_or(|model| profile.model_id == model))
+        .collect();
+    match matches.as_slice() {
+        [single] => Ok((single.id, Some(single.model_id.clone()))),
+        [] => bail!("no saved voice profile matches \"{trimmed}\""),
+        many => {
+            if let Some(active) = active_model {
+                let active_matches: Vec<&&VoiceProfile> =
+                    many.iter().filter(|p| p.model_id == active).collect();
+                if active_matches.len() == 1 {
+                    let chosen = *active_matches[0];
+                    return Ok((chosen.id, Some(chosen.model_id.clone())));
+                }
+            }
+            bail!(
+                "multiple saved voice profiles are named \"{trimmed}\"; specify a profile UUID or --model"
+            );
+        }
+    }
+}
+
+fn install_interrupt_handler() {
+    INTERRUPTED.store(false, Ordering::Relaxed);
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        extern "C" fn handle_sigint(_sig: i32) {
+            INTERRUPTED.store(true, Ordering::Relaxed);
+        }
+        const SIGINT: i32 = 2;
+        // SAFETY: `handle_sigint` only performs an async-signal-safe atomic store.
+        unsafe {
+            let _ = signal(SIGINT, handle_sigint);
+        }
+    }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler: Option<unsafe extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
+        }
+        unsafe extern "system" fn handle_ctrl(_ctrl_type: u32) -> i32 {
+            INTERRUPTED.store(true, Ordering::Relaxed);
+            1
+        }
+        // SAFETY: `handle_ctrl` only sets an atomic flag and returns TRUE (handled).
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(handle_ctrl), 1);
         }
     }
 }
@@ -258,28 +441,97 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Speak {
             text,
-            voice_profile_id,
+            model,
+            language,
+            voice,
+            voice_profile,
+            random_voice_per_paragraph,
             queue,
-            confirm_long_text,
+            allow_long_text,
+            rate,
             pace,
+            output,
+            export_rate,
+            no_play,
+            detach,
+            json,
         } => {
-            let text = text.map(Ok).unwrap_or_else(read_stdin)?;
-            let response = authorized(Client::new().post(format!("{base}/jobs")))?
+            validate_speak_options(
+                voice.as_deref(),
+                voice_profile.as_deref(),
+                random_voice_per_paragraph,
+                rate,
+                output.as_deref(),
+                export_rate,
+                no_play,
+                detach,
+            )?;
+            let text = if text.is_empty() {
+                read_stdin()?
+            } else {
+                let joined = text.join(" ");
+                if joined.trim().is_empty() {
+                    bail!("provide text as an argument or on standard input");
+                }
+                joined
+            };
+            let (voice_profile_id, resolved_model) = if let Some(identifier) = voice_profile {
+                let profiles: Vec<VoiceProfile> =
+                    serde_json::from_value(get_json(base, "voices")?)
+                        .context("service returned invalid voice profiles")?;
+                let active_model = get_json(base, "state")
+                    .ok()
+                    .and_then(|s| s["active_model_id"].as_str().map(str::to_owned));
+                let (id, profile_model) = resolve_voice_profile_from_list(
+                    &identifier,
+                    model.as_deref(),
+                    active_model.as_deref(),
+                    &profiles,
+                )?;
+                (Some(id), model.or(profile_model))
+            } else {
+                (None, model)
+            };
+            let voice_mode =
+                random_voice_per_paragraph.then_some(VoiceSynthesisMode::RandomPerParagraph);
+            let client = Client::new();
+            let response = authorized(client.post(format!("{base}/jobs")))?
                 .json(&SpeechSubmission {
-                    preset_voice_id: None,
-                    voice_mode: None,
-                    model_id: None,
-                    language: None,
+                    preset_voice_id: voice,
+                    voice_mode,
+                    model_id: resolved_model,
+                    language,
                     text,
                     voice_profile_id,
                     source: SpeechSource::Cli,
                     queue_policy: queue.into(),
-                    confirmed_long_text: confirm_long_text,
+                    confirmed_long_text: allow_long_text,
                     speaking_pace: pace,
+                    playback_rate: rate,
+                    playback_enabled: no_play.then_some(false),
                 })
                 .send()
                 .context("cannot connect to sayIt service")?;
-            print_response(response)?;
+            let job = parse_job_response(response)?;
+            if detach {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&job)?);
+                } else {
+                    println!("{}", job.id);
+                }
+                return Ok(());
+            }
+            install_interrupt_handler();
+            let completed = wait_for_job(&client, base, job.id, json)?;
+            if let Some(destination) = output {
+                save_job_audio(&client, base, completed.id, &destination, export_rate.unwrap_or(1.0))?;
+                if !json {
+                    eprintln!("Saved {}", destination.display());
+                }
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&completed)?);
+            }
         }
         Command::Status => get_and_print(base, "state")?,
         Command::Jobs => get_and_print(base, "jobs")?,
@@ -504,6 +756,103 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn job_state_label(state: &JobState) -> &'static str {
+    match state {
+        JobState::Queued => "queued",
+        JobState::Synthesizing => "synthesizing",
+        JobState::Playing => "playing",
+        JobState::Paused => "paused",
+        JobState::Completed => "completed",
+        JobState::Failed => "failed",
+        JobState::Cancelled => "cancelled",
+    }
+}
+
+fn sleep_interruptible(total: Duration) -> bool {
+    let slice = Duration::from_millis(50);
+    let mut remaining = total;
+    while !remaining.is_zero() {
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            return true;
+        }
+        let step = remaining.min(slice);
+        std::thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+    INTERRUPTED.load(Ordering::Relaxed)
+}
+
+fn wait_for_job(client: &Client, base: &str, id: Uuid, json: bool) -> Result<SpeechJob> {
+    let mut last_state: Option<JobState> = None;
+    loop {
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            let _ = authorized(client.delete(format!("{base}/jobs/{id}")))?
+                .send();
+            if !json {
+                eprintln!("cancelled");
+            }
+            bail!("speech job cancelled");
+        }
+        let response = authorized(client.get(format!("{base}/jobs/{id}")))?
+            .send()
+            .context("cannot connect to sayIt service")?;
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            sleep_interruptible(Duration::from_secs(1));
+            continue;
+        }
+        let job = parse_job_response(response)?;
+        if last_state.as_ref() != Some(&job.state) {
+            if !json {
+                eprintln!("{}", job_state_label(&job.state));
+            }
+            last_state = Some(job.state.clone());
+        }
+        match job.state {
+            JobState::Completed => return Ok(job),
+            JobState::Cancelled => bail!("speech job cancelled"),
+            JobState::Failed => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&job)?);
+                }
+                let detail = job
+                    .error
+                    .unwrap_or_else(|| "speech synthesis failed".into());
+                bail!("{detail}");
+            }
+            JobState::Queued | JobState::Synthesizing | JobState::Playing | JobState::Paused => {
+                sleep_interruptible(Duration::from_millis(350));
+            }
+        }
+    }
+}
+
+fn save_job_audio(
+    client: &Client,
+    base: &str,
+    id: Uuid,
+    destination: &Path,
+    export_rate: f64,
+) -> Result<()> {
+    let url = format!("{base}/history/{id}/audio?rate={export_rate}");
+    let response = authorized(client.get(url))?
+        .send()
+        .context("cannot download generated audio from sayIt service")?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().unwrap_or_default();
+        bail!("service returned {status}: {body}");
+    }
+    let bytes = response.bytes()?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .with_context(|| format!("could not create {}", destination.display()))?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 fn normalized_args() -> Vec<String> {
     normalize_args(std::env::args().collect())
 }
@@ -531,20 +880,22 @@ fn normalize_args(mut args: Vec<String>) -> Vec<String> {
     ];
     let mut index = 1;
     while index < args.len() {
-        if args[index] == "--service-url" || args[index] == "--token" {
+        let arg = args[index].as_str();
+        if arg == "--service-url" || arg == "--token" {
             index += 2;
-        } else if args[index].starts_with("--service-url=")
-            || args[index].starts_with("--token=")
-            || args[index].starts_with('-')
-        {
+        } else if arg.starts_with("--service-url=") || arg.starts_with("--token=") {
             index += 1;
+        } else if matches!(arg, "-h" | "--help" | "-V" | "--version") {
+            return args;
         } else {
-            if !known.contains(&args[index].as_str()) {
+            if !known.contains(&arg) {
                 args.insert(index, "speak".into());
             }
-            break;
+            return args;
         }
     }
+    // No subcommand or positional text provided (e.g. `printf 'hi' | sayit`).
+    args.push("speak".into());
     args
 }
 
@@ -555,6 +906,20 @@ fn read_stdin() -> Result<String> {
         bail!("provide text as an argument or on standard input");
     }
     Ok(text)
+}
+
+fn parse_json_response(response: reqwest::blocking::Response) -> Result<serde_json::Value> {
+    let status = response.status();
+    let body = response.text()?;
+    if !status.is_success() {
+        bail!("service returned {status}: {body}");
+    }
+    serde_json::from_str(&body).context("service returned invalid JSON")
+}
+
+fn parse_job_response(response: reqwest::blocking::Response) -> Result<SpeechJob> {
+    let value = parse_json_response(response)?;
+    serde_json::from_value(value).context("service returned invalid speech job JSON")
 }
 
 fn get_and_print(base: &str, resource: &str) -> Result<()> {
@@ -568,12 +933,7 @@ fn get_json(base: &str, resource: &str) -> Result<serde_json::Value> {
     let response = authorized(Client::new().get(format!("{base}/{resource}")))?
         .send()
         .context("cannot connect to sayIt service")?;
-    let status = response.status();
-    let body = response.text()?;
-    if !status.is_success() {
-        bail!("service returned {status}: {body}");
-    }
-    serde_json::from_str(&body).context("service returned invalid JSON")
+    parse_json_response(response)
 }
 
 fn post_and_print(base: &str, resource: &str, body: Option<serde_json::Value>) -> Result<()> {
@@ -611,12 +971,7 @@ fn delete_and_print(base: &str, resource: &str) -> Result<()> {
 }
 
 fn print_response(response: reqwest::blocking::Response) -> Result<()> {
-    let status = response.status();
-    let body = response.text()?;
-    if !status.is_success() {
-        bail!("service returned {status}: {body}");
-    }
-    let json: serde_json::Value = serde_json::from_str(&body)?;
+    let json: serde_json::Value = parse_json_response(response)?;
     println!("{}", serde_json::to_string_pretty(&json)?);
     Ok(())
 }
@@ -736,11 +1091,54 @@ fn load_api_token() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sayit_protocol::{VoiceQuality, VoiceReferenceKind};
 
     #[test]
     fn cli_parses_every_parity_command_family() {
         let cases: &[&[&str]] = &[
             &["sayit", "speak", "hello"],
+            &[
+                "sayit",
+                "speak",
+                "Save this speech",
+                "--model",
+                "phonon-31m-en",
+                "--language",
+                "en",
+                "--voice",
+                "Zoey",
+                "--rate",
+                "1.25",
+                "--output",
+                "./speech.wav",
+                "--export-rate",
+                "1.2",
+                "--no-play",
+                "--allow-long-text",
+                "--json",
+            ],
+            &[
+                "sayit",
+                "speak",
+                "Hello",
+                "--voice-profile",
+                "My Narrator",
+                "--detach",
+            ],
+            &[
+                "sayit",
+                "speak",
+                "Hello",
+                "--voice-profile-id",
+                "00000000-0000-0000-0000-000000000001",
+                "--confirm-long-text",
+            ],
+            &[
+                "sayit",
+                "speak",
+                "Paragraph one.\nParagraph two.",
+                "--random-voice-per-paragraph",
+            ],
             &["sayit", "status"],
             &["sayit", "jobs"],
             &["sayit", "models"],
@@ -806,17 +1204,24 @@ mod tests {
     }
 
     #[test]
-    fn bare_text_is_normalized_to_the_default_speak_command() {
-        let arguments = vec!["sayit".into(), "Read this".into()];
-        let cli = Cli::try_parse_from(normalize_args(arguments)).unwrap();
-        assert!(matches!(cli.command, Command::Speak { .. }));
+    fn bare_text_stdin_and_speak_flags_normalize_to_speak() {
+        for raw in [
+            vec!["sayit", "Read this"],
+            vec!["sayit"],
+            vec!["sayit", "-o", "speech.wav", "--no-play"],
+            vec!["sayit", "--token", "secret", "Read", "aloud"],
+        ] {
+            let normalized = normalize_args(raw.into_iter().map(String::from).collect());
+            let cli = Cli::try_parse_from(normalized).unwrap();
+            assert!(matches!(cli.command, Command::Speak { .. }));
+        }
         let skill = normalize_args(vec!["sayit".into(), "skill".into(), "path".into()]);
         assert_eq!(skill, vec!["sayit", "skill", "path"]);
     }
 
     #[test]
     fn resolves_bundled_skill_across_packaged_and_dev_layouts() {
-        let root = std::env::temp_dir().join(format!("sayit-skill-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("sayit-skill-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
 
         // 1. Portable / Windows / .deb sibling layout: <dir>/sayit + <dir>/skills/sayit/SKILL.md
@@ -877,5 +1282,106 @@ mod tests {
         assert!(resolve_bundled_skill_path(&empty, None, Some(empty.parent().unwrap())).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn speak_option_validation_rejects_invalid_combinations_and_existing_outputs() {
+        let dir = std::env::temp_dir().join(format!("sayit-cli-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("existing.wav");
+        std::fs::write(&existing, b"RIFF").unwrap();
+        let fresh = dir.join("fresh.wav");
+        let missing_dir = dir.join("nope/out.wav");
+
+        // Valid export
+        assert!(
+            validate_speak_options(None, None, false, Some(1.2), Some(&fresh), Some(1.5), true, false)
+                .is_ok()
+        );
+        // Existing output refused
+        assert!(
+            validate_speak_options(None, None, false, None, Some(&existing), None, false, false)
+                .is_err()
+        );
+        // Non-existent parent directory refused
+        assert!(
+            validate_speak_options(None, None, false, None, Some(&missing_dir), None, false, false)
+                .is_err()
+        );
+        // --no-play and --export-rate require --output
+        assert!(
+            validate_speak_options(None, None, false, None, None, None, true, false).is_err()
+        );
+        assert!(
+            validate_speak_options(None, None, false, None, None, Some(1.2), false, false).is_err()
+        );
+        // --output cannot combine with --detach
+        assert!(
+            validate_speak_options(None, None, false, None, Some(&fresh), None, false, true)
+                .is_err()
+        );
+        // Mutually exclusive voice flags
+        assert!(
+            validate_speak_options(Some("Zoey"), Some("Narrator"), false, None, None, None, false, false)
+                .is_err()
+        );
+        assert!(
+            validate_speak_options(Some("Zoey"), None, true, None, None, None, false, false)
+                .is_err()
+        );
+        // Out of range rates
+        assert!(
+            validate_speak_options(None, None, false, Some(3.5), None, None, false, false).is_err()
+        );
+        assert!(
+            validate_speak_options(None, None, false, None, Some(&fresh), Some(0.25), false, false)
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_profile_resolution_supports_uuid_and_exact_name() {
+        let id1 = Uuid::new_v4();
+        let id2 = Uuid::new_v4();
+        let make = |id, name: &str, model: &str| VoiceProfile {
+            generated: false,
+            language: None,
+            generation_tuning: None,
+            id,
+            name: name.into(),
+            model_id: model.into(),
+            reference_kind: VoiceReferenceKind::Audio,
+            reference_audio_path: "voice.wav".into(),
+            reference_text: None,
+            reference_duration_seconds: 5.0,
+            created_at: Default::default(),
+            quality: VoiceQuality::default(),
+            refinement_steps: 5,
+        };
+        let profiles = vec![
+            make(id1, "Narrator", "qwen3-tts-06b-base"),
+            make(id2, "Narrator", "pocket-tts-int8"),
+        ];
+        assert_eq!(
+            resolve_voice_profile_from_list(&id1.to_string(), None, None, &profiles).unwrap(),
+            (id1, Some("qwen3-tts-06b-base".into()))
+        );
+        assert_eq!(
+            resolve_voice_profile_from_list("Narrator", Some("pocket-tts-int8"), None, &profiles)
+                .unwrap(),
+            (id2, Some("pocket-tts-int8".into()))
+        );
+        assert_eq!(
+            resolve_voice_profile_from_list("Narrator", None, Some("qwen3-tts-06b-base"), &profiles)
+                .unwrap(),
+            (id1, Some("qwen3-tts-06b-base".into()))
+        );
+        assert!(
+            resolve_voice_profile_from_list("Narrator", None, None, &profiles).is_err()
+        );
+        assert!(
+            resolve_voice_profile_from_list("Missing", None, None, &profiles).is_err()
+        );
     }
 }

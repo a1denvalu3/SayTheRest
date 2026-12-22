@@ -153,6 +153,7 @@ mod tests {
                 confirmed_long_text: true,
                 voice_profile_id: None,
                 speaking_pace: None,
+                ..Default::default()
             }),
         )
         .await
@@ -232,6 +233,7 @@ mod tests {
                 confirmed_long_text: true,
                 voice_profile_id: None,
                 speaking_pace: Some(1.25),
+                ..Default::default()
             }),
         )
         .await;
