@@ -845,6 +845,7 @@ impl ManagedEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::{Qwen3TtsConfig, Qwen3TtsMode};
 
     #[test]
