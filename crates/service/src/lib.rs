@@ -526,7 +526,12 @@ impl ServiceState {
                 {
                     speech_blocks::paragraph_blocks(&text, chunk_character_target)
                 } else {
-                    speech_blocks::speech_blocks(&text, chunk_character_target)
+                    speech_blocks::speech_blocks_with_breaks(
+                        &text,
+                        chunk_character_target,
+                        &job.list_item_start_offsets,
+                        &job.paragraph_break_start_offsets,
+                    )
                 };
                 for (index, block) in blocks.iter().enumerate() {
                     anyhow::ensure!(
@@ -1386,9 +1391,9 @@ async fn regenerate_history(
     } else {
         item.job.speaking_pace
     };
-    submit_job(
-        State(state),
-        Json(SpeechSubmission {
+    submit_job_with_offsets(
+        state,
+        SpeechSubmission {
             preset_voice_id: item.job.preset_voice_id,
             voice_mode: Some(item.job.voice_mode),
             model_id: item.job.model_id,
@@ -1399,7 +1404,11 @@ async fn regenerate_history(
             queue_policy: QueuePolicy::Replace,
             confirmed_long_text: true,
             speaking_pace,
-        }),
+        },
+        Some((
+            item.job.list_item_start_offsets,
+            item.job.paragraph_break_start_offsets,
+        )),
     )
     .await
 }
@@ -2605,6 +2614,14 @@ async fn submit_job(
     State(state): State<ServiceState>,
     Json(submission): Json<SpeechSubmission>,
 ) -> Result<(StatusCode, Json<SpeechJob>), (StatusCode, String)> {
+    submit_job_with_offsets(state, submission, None).await
+}
+
+async fn submit_job_with_offsets(
+    state: ServiceState,
+    submission: SpeechSubmission,
+    preserved_offsets: Option<(Vec<usize>, Vec<usize>)>,
+) -> Result<(StatusCode, Json<SpeechJob>), (StatusCode, String)> {
     let model_id =
         submission
             .model_id
@@ -2673,6 +2690,13 @@ async fn submit_job(
         },
     );
     let text = cleaned.text;
+    let (list_item_start_offsets, paragraph_break_start_offsets) = match preserved_offsets {
+        Some((list, breaks)) if !list.is_empty() || !breaks.is_empty() => (list, breaks),
+        _ => (
+            cleaned.list_item_start_offsets,
+            cleaned.paragraph_break_start_offsets,
+        ),
+    };
     if text.is_empty() {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -2827,6 +2851,8 @@ async fn submit_job(
         } else {
             submission.speaking_pace
         },
+        list_item_start_offsets,
+        paragraph_break_start_offsets,
     };
     inner.jobs.push_back(job.clone());
     drop(inner);
@@ -3161,6 +3187,8 @@ mod tests {
             error: None,
             voice_profile_id: None,
             speaking_pace: None,
+            list_item_start_offsets: Vec::new(),
+            paragraph_break_start_offsets: Vec::new(),
         });
         let Json(snapshot) = snapshot(State(state)).await;
         assert_eq!(snapshot.playback.state, Some(JobState::Synthesizing));
@@ -3188,6 +3216,8 @@ mod tests {
             error: None,
             voice_profile_id: None,
             speaking_pace: None,
+            list_item_start_offsets: Vec::new(),
+            paragraph_break_start_offsets: Vec::new(),
         };
         let mut inner = InnerState::default();
         inner.jobs.push_back(make_job(active_id, JobState::Playing));
@@ -3241,6 +3271,8 @@ mod tests {
             error: None,
             voice_profile_id: submission.voice_profile_id,
             speaking_pace: submission.speaking_pace,
+            list_item_start_offsets: Vec::new(),
+            paragraph_break_start_offsets: Vec::new(),
         };
         state.inner.write().await.jobs.push_back(job);
         state.persist().await.unwrap();
@@ -3266,6 +3298,8 @@ mod tests {
             error: Some("stale error".into()),
             voice_profile_id: None,
             speaking_pace: None,
+            list_item_start_offsets: Vec::new(),
+            paragraph_break_start_offsets: Vec::new(),
         });
         let partial = directory
             .path()
@@ -3316,6 +3350,8 @@ mod tests {
             error: None,
             voice_profile_id: None,
             speaking_pace: None,
+            list_item_start_offsets: Vec::new(),
+            paragraph_break_start_offsets: Vec::new(),
         });
         state.persist().await.unwrap();
         state.inner.write().await.settings.volume = 0.75;
@@ -3798,6 +3834,8 @@ for line in sys.stdin:
             error: None,
             voice_profile_id: None,
             speaking_pace: None,
+            list_item_start_offsets: Vec::new(),
+            paragraph_break_start_offsets: Vec::new(),
         });
         stop(State(state.clone())).await.unwrap();
         assert!(state.synthesis_cancelled.load(Ordering::Relaxed));
@@ -4084,6 +4122,8 @@ for line in sys.stdin:
                 error: None,
                 voice_profile_id: Some(id),
                 speaking_pace: None,
+                list_item_start_offsets: Vec::new(),
+                paragraph_break_start_offsets: Vec::new(),
             };
             // Keep this synthesis out of the playback queue so the test never
             // opens an audio device. The normal synthesis path still runs.
@@ -4596,6 +4636,8 @@ for line in sys.stdin:
                 error: None,
                 voice_profile_id: None,
                 speaking_pace: None,
+                list_item_start_offsets: Vec::new(),
+                paragraph_break_start_offsets: Vec::new(),
             },
             audio_path: Some(path.display().to_string()),
             duration_seconds: Some(1.0),
@@ -4662,6 +4704,8 @@ for line in sys.stdin:
                 error: None,
                 voice_profile_id: None,
                 speaking_pace: None,
+                list_item_start_offsets: Vec::new(),
+                paragraph_break_start_offsets: Vec::new(),
             },
             audio_path: None,
             duration_seconds: None,
