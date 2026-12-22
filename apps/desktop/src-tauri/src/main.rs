@@ -1497,6 +1497,12 @@ mod tests {
         assert!(packaging.contains("LINUXDEPLOY_SHA256="));
         assert!(packaging.contains("APPIMAGETOOL_SHA256="));
         assert!(packaging.contains("verify_sha256"));
+        assert!(packaging.contains("skills/sayit/SKILL.md"));
+        assert!(packaging.contains("$DEB_ROOT/opt/sayit/"));
+        assert!(packaging.contains("$APPDIR/usr/share/sayit/"));
+        let skill = include_str!("../../../../skills/sayit/SKILL.md");
+        assert!(skill.contains("name: sayit"));
+        assert!(skill.contains("sayit skill path"));
     }
 
     #[test]
