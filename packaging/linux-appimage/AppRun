@@ -3,13 +3,30 @@ set -eu
 APP_ROOT=${APPDIR:?AppImage runtime did not provide APPDIR}
 export LD_LIBRARY_PATH="$APP_ROOT/usr/bin/runtime/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
+run_desktop() {
+  for bundle_dir in \
+    "$APP_ROOT"/usr/lib/*/webkit2gtk-4.1/injected-bundle \
+    "$APP_ROOT"/usr/lib/webkit2gtk-4.1/injected-bundle \
+    "$APP_ROOT"/usr/lib64/webkit2gtk-4.1/injected-bundle \
+    "$APP_ROOT"/usr/libexec/webkit2gtk-4.1/injected-bundle; do
+    if [ -d "$bundle_dir" ]; then
+      export WEBKIT_INJECTED_BUNDLE_PATH="$bundle_dir"
+      break
+    fi
+  done
+  # Bundled libwebkit2gtk resolves helper binaries via ././-patched paths
+  # relative to $APPDIR/usr so non-Debian distros never probe host paths.
+  cd "$APP_ROOT/usr"
+  exec "$APP_ROOT/usr/bin/sayit-desktop" "$@"
+}
+
 if [ "${1:-}" = "--service" ]; then
   shift
   exec "$APP_ROOT/usr/bin/sayit-service" "$@"
 fi
 if [ "${1:-}" = "--desktop" ]; then
   shift
-  exec "$APP_ROOT/usr/bin/sayit-desktop" "$@"
+  run_desktop "$@"
 fi
 if [ "${1:-}" = "--cli" ]; then
   shift
@@ -85,4 +102,4 @@ Hidden=true
 EOF
   fi
 fi
-exec "$APP_ROOT/usr/bin/sayit-desktop" "$@"
+run_desktop "$@"

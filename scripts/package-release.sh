@@ -209,13 +209,115 @@ EOF
   APPIMAGE_OUTPUT="$ROOT_DIR/dist/sayIt-${VERSION}-x86_64.AppImage"
   APPIMAGE_TEMP="$ROOT_DIR/dist/sayIt-${VERSION}-x86_64.new.AppImage"
   rm -f "$APPIMAGE_TEMP"
+  # Bundle WebKitGTK helper processes and injected bundle alongside the bundled
+  # libwebkit2gtk-4.1.so so the AppImage works on non-Debian distros (e.g. Arch,
+  # Fedora) that do not have /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1.
+  WEBKIT_DIR=$(python3 - "$APPDIR/usr/bin/sayit-desktop" <<'PY'
+import pathlib, re, subprocess, sys
+
+desktop_bin = sys.argv[1]
+pattern = re.compile(rb'/usr/(?:lib(?:64)?(?:/[^/\x00]+)?|libexec)/webkit2gtk-4\.1(?=\x00|/)')
+candidates = []
+ldd_out = subprocess.check_output(['ldd', desktop_bin], text=True)
+for line in ldd_out.splitlines():
+    if 'libwebkit2gtk-4.1.so' not in line or '=>' not in line:
+        continue
+    lib_path = pathlib.Path(line.split('=>', 1)[1].strip().split()[0])
+    if lib_path.is_file():
+        for match in pattern.findall(lib_path.read_bytes()):
+            text = match.decode('ascii')
+            if text not in candidates:
+                candidates.append(text)
+for fallback in (
+    '/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1',
+    '/usr/lib64/webkit2gtk-4.1',
+    '/usr/lib/webkit2gtk-4.1',
+    '/usr/libexec/webkit2gtk-4.1',
+):
+    if fallback not in candidates:
+        candidates.append(fallback)
+for candidate in candidates:
+    root = pathlib.Path(candidate)
+    if (root / 'WebKitNetworkProcess').is_file() and (root / 'WebKitWebProcess').is_file():
+        print(candidate)
+        sys.exit(0)
+sys.exit('Could not locate webkit2gtk-4.1 helper executables on build host')
+PY
+)
+  WEBKIT_REL="${WEBKIT_DIR#/}"
+  WEBKIT_DEST="$APPDIR/$WEBKIT_REL"
+  mkdir -p "$WEBKIT_DEST/injected-bundle"
+  WEBKIT_DEPLOY_ARGS=()
+  WEBKIT_HELPERS=()
+  for helper in WebKitNetworkProcess WebKitWebProcess injected-bundle/libwebkit2gtkinjectedbundle.so; do
+    if [ ! -f "$WEBKIT_DIR/$helper" ]; then
+      echo "Missing required WebKit helper: $WEBKIT_DIR/$helper" >&2
+      exit 1
+    fi
+    cp -L "$WEBKIT_DIR/$helper" "$WEBKIT_DEST/$helper"
+    WEBKIT_DEPLOY_ARGS+=(--deploy-deps-only "$WEBKIT_DEST/$helper")
+    WEBKIT_HELPERS+=("$WEBKIT_DEST/$helper")
+  done
+  if [ -f "$WEBKIT_DIR/WebKitGPUProcess" ]; then
+    cp -L "$WEBKIT_DIR/WebKitGPUProcess" "$WEBKIT_DEST/WebKitGPUProcess"
+    WEBKIT_DEPLOY_ARGS+=(--deploy-deps-only "$WEBKIT_DEST/WebKitGPUProcess")
+    WEBKIT_HELPERS+=("$WEBKIT_DEST/WebKitGPUProcess")
+  fi
+  chmod 755 "$WEBKIT_DEST/WebKitNetworkProcess" "$WEBKIT_DEST/WebKitWebProcess"
+  if [ -f "$WEBKIT_DEST/WebKitGPUProcess" ]; then
+    chmod 755 "$WEBKIT_DEST/WebKitGPUProcess"
+  fi
   APPIMAGE_EXTRACT_AND_RUN=1 \
     "$LINUXDEPLOY" --appdir "$APPDIR" \
       --executable "$APPDIR/usr/bin/sayit-desktop" \
       --executable "$APPDIR/usr/bin/sayit-service" \
       --executable "$APPDIR/usr/bin/sayit-inference-worker" \
+      "${WEBKIT_DEPLOY_ARGS[@]}" \
       --desktop-file "$APPDIR/usr/share/applications/sayit.desktop" \
       --icon-file "$APPDIR/usr/share/icons/hicolor/256x256/apps/sayit.png"
+  for helper in "${WEBKIT_HELPERS[@]}"; do
+    if ! readelf -d "$helper" | grep -Eq '(RPATH|RUNPATH).*\$ORIGIN/'; then
+      echo "Bundled WebKit helper is missing an \$ORIGIN RUNPATH/RPATH: $helper" >&2
+      exit 1
+    fi
+  done
+
+  # Rewrite only the compiled-in webkit2gtk-4.1 helper prefix from /usr/... to
+  # ././... (identical byte length) so bundled libwebkit2gtk spawns the bundled
+  # helpers relative to $APPDIR/usr (set as CWD in AppRun) without altering
+  # unrelated /usr paths such as /usr/share or /usr/bin/bwrap.
+  python3 - "$APPDIR/usr/lib" "$WEBKIT_DIR" <<'PY'
+import os, pathlib, sys
+
+lib_dir = pathlib.Path(sys.argv[1])
+old_prefix = sys.argv[2].encode('ascii')
+if not old_prefix.startswith(b'/usr/'):
+    sys.exit(f'Unexpected WebKit helper directory prefix: {old_prefix!r}')
+new_prefix = b'././' + old_prefix[4:]
+assert len(old_prefix) == len(new_prefix)
+
+patched_files = 0
+total_replacements = 0
+for path in sorted(lib_dir.glob('libwebkit2gtk-4.1.so*')):
+    if path.is_symlink() or not path.is_file():
+        continue
+    data = path.read_bytes()
+    count = data.count(old_prefix)
+    if count == 0:
+        continue
+    os.chmod(path, path.stat().st_mode | 0o200)
+    updated = data.replace(old_prefix, new_prefix)
+    assert len(updated) == len(data)
+    assert old_prefix not in updated
+    path.write_bytes(updated)
+    patched_files += 1
+    total_replacements += count
+
+if patched_files == 0 or total_replacements == 0:
+    sys.exit(f'Failed to patch {old_prefix.decode()} in bundled libwebkit2gtk-4.1')
+print(f'Patched {total_replacements} WebKit helper path(s) in {patched_files} file(s)')
+PY
+
   APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 \
     "$APPIMAGETOOL" "$APPDIR" "$APPIMAGE_TEMP"
   mv -f "$APPIMAGE_TEMP" "$APPIMAGE_OUTPUT"
