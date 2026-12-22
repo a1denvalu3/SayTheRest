@@ -19,10 +19,10 @@
     check($('#voice-file-form').hidden&&document.querySelectorAll('[data-preset-action]').length===0,'Base hides unsupported imported voice files and fixed presets');
     check(document.documentElement.scrollWidth<=innerWidth,'Qwen voice controls fit the native management window');
     modeButton('random_per_paragraph').click();
-    await until(async()=>(await get('settings')).voice_mode_by_model[model.id]==='random_per_paragraph'&&modeButton('random_per_paragraph')?.disabled);
+    await until(async()=>(await get('settings')).voice_mode_by_model[model.id]==='random_per_paragraph'&&modeButton('random_per_paragraph')?.disabled&&!modeButton('automatic_stable')?.disabled);
     check((await get('settings')).active_voice_profile_id===null,'paragraph mode updates the real service without creating a profile');
     modeButton('automatic_stable').click();
-    await until(async()=>(await get('settings')).voice_mode_by_model[model.id]==='automatic_stable'&&modeButton('automatic_stable')?.disabled);
+    await until(async()=>(await get('settings')).voice_mode_by_model[model.id]==='automatic_stable'&&modeButton('automatic_stable')?.disabled&&!modeButton('random_per_paragraph')?.disabled);
     check(true,'stable reading mode can be selected again');
     const form=$('#discovery-form');
     check([...form.elements.language.options].map(option=>option.value).join(',')===model.languages.join(','),'discovery offers exactly the installed model languages');
