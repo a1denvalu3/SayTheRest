@@ -37,10 +37,48 @@ struct ReadyResponse {
     quantization: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerErrorKind {
+    GenerationLimit,
+    EmptySpeech,
+    InvalidRequest,
+    Runtime,
+}
+
+impl WorkerErrorKind {
+    pub fn infer_from_message(message: &str) -> Self {
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("reached its generation limit") {
+            Self::GenerationLimit
+        } else if lower.contains("produced no speech") || lower.contains("did not produce audio") {
+            Self::EmptySpeech
+        } else {
+            Self::Runtime
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct WorkerSynthesisError {
+    pub kind: WorkerErrorKind,
+    pub detail: String,
+}
+
+impl std::fmt::Display for WorkerSynthesisError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "speech synthesis failed: {}", self.detail)
+    }
+}
+
+impl std::error::Error for WorkerSynthesisError {}
+
 #[derive(Deserialize)]
 struct SynthesisResponse {
     ok: Option<bool>,
     error: Option<String>,
+    #[serde(default)]
+    error_kind: Option<WorkerErrorKind>,
     audio: Option<WorkerAudio>,
 }
 
@@ -56,7 +94,7 @@ struct WorkerAudio {
 enum ParsedWorkerMessage {
     Audio { sample_rate: u32, samples: Vec<f32> },
     Ok,
-    Error(String),
+    Error { detail: String, kind: WorkerErrorKind },
     Eof,
 }
 
@@ -371,11 +409,13 @@ impl ResidentSpeechWorker {
                                 } else if response.ok == Some(true) {
                                     Ok(ParsedWorkerMessage::Ok)
                                 } else {
-                                    Ok(ParsedWorkerMessage::Error(
-                                        response
-                                            .error
-                                            .unwrap_or_else(|| "invalid worker response".into()),
-                                    ))
+                                    let detail = response
+                                        .error
+                                        .unwrap_or_else(|| "invalid worker response".into());
+                                    let kind = response
+                                        .error_kind
+                                        .unwrap_or_else(|| WorkerErrorKind::infer_from_message(&detail));
+                                    Ok(ParsedWorkerMessage::Error { detail, kind })
                                 }
                             }
                             Err(err) => Err(err),
@@ -388,6 +428,7 @@ impl ResidentSpeechWorker {
                     }
                 }
             });
+            let mut worker_synchronized = false;
             let result = (|| -> Result<()> {
                 loop {
                     anyhow::ensure!(
@@ -414,9 +455,16 @@ impl ResidentSpeechWorker {
                                 sink(&samples, sample_rate)?;
                             }
                         }
-                        ParsedWorkerMessage::Ok => return Ok(()),
-                        ParsedWorkerMessage::Error(detail) => {
-                            bail!("speech synthesis failed: {detail}");
+                        ParsedWorkerMessage::Ok => {
+                            worker_synchronized = true;
+                            return Ok(());
+                        }
+                        ParsedWorkerMessage::Error { detail, kind } => {
+                            // The worker finished its turn and flushed a structured error
+                            // response, so its stdio protocol remains synchronized and the
+                            // warm model can handle retries or subsequent requests.
+                            worker_synchronized = true;
+                            return Err(WorkerSynthesisError { kind, detail }.into());
                         }
                         ParsedWorkerMessage::Eof => {
                             bail!("speech worker exited during synthesis");
@@ -424,7 +472,7 @@ impl ResidentSpeechWorker {
                     }
                 }
             })();
-            if result.is_err() {
+            if !worker_synchronized {
                 let _ = self.child.kill();
             }
             drop(rx);

@@ -5,6 +5,7 @@ All service state is private to this run. --headless skips audio-device checks.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,21 @@ import urllib.error
 import urllib.request
 
 
+@contextmanager
+def temporary_test_directory(prefix='sayit-discovery-test-',timeout=15):
+    root=Path(tempfile.mkdtemp(prefix=prefix))
+    try:yield root
+    finally:
+        deadline=time.monotonic()+timeout
+        while True:
+            try:shutil.rmtree(root);break
+            except OSError as error:
+                if isinstance(error,FileNotFoundError) and not root.exists():break
+                transient=os.name=='nt' and getattr(error,'winerror',None) in {2,3,5,32,33,145}
+                if not transient or time.monotonic()>=deadline:raise
+                time.sleep(.2)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config',type=Path,required=True)
@@ -27,8 +43,7 @@ def main():
     parser.add_argument('--reference-output',type=Path,help='Keep the generated synthetic reference for further local model tests')
     args=parser.parse_args()
     binary=args.bin_dir.resolve()/('sayit-service.exe' if os.name=='nt' else 'sayit-service')
-    with tempfile.TemporaryDirectory(prefix='sayit-discovery-test-') as temporary:
-        root=Path(temporary)
+    with temporary_test_directory() as root:
         with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
         with (root/'service.log').open('w+') as log:
             service=subprocess.Popen([str(binary),'--data-dir',str(root),'--port',str(port),'--config',str(args.config.resolve())],stdout=log,stderr=subprocess.STDOUT)
@@ -38,8 +53,11 @@ def main():
                     assert service.poll() is None;assert time.monotonic()<end;time.sleep(.05)
                 token=(root/'api-token').read_text().strip()
                 def api(resource,body=None,method=None):
-                    req=urllib.request.Request(f'http://127.0.0.1:{port}/v1/'+resource,data=None if body is None else json.dumps(body).encode(),method=method,
-                        headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
+                    data=None if body is None else json.dumps(body).encode()
+                    headers={'Authorization':'Bearer '+token}
+                    if data is not None:headers['Content-Type']='application/json'
+                    elif method=='POST':data=b''
+                    req=urllib.request.Request(f'http://127.0.0.1:{port}/v1/'+resource,data=data,method=method,headers=headers)
                     try:
                         with urllib.request.urlopen(req,timeout=15) as response:
                             data=response.read();return json.loads(data) if data else None
@@ -76,7 +94,7 @@ def main():
                 assert candidate['save_error'] is None,candidate
                 assert api('history')==[],'discovery created speech history'
                 if not args.headless:
-                    api(f"voices/discovery/{candidate['id']}/preview",{})
+                    api(f"voices/discovery/{candidate['id']}/preview",method='POST')
                     playback=api('state')['playback'];assert playback['spoken_text']==sample and any(playback['amplitudes'])
                     api('playback/seek',{'seconds':playback['duration_seconds']-.1})
                     until(lambda:api('state')['playback']['state']=='completed')
@@ -89,7 +107,7 @@ def main():
                 if args.reference_output:
                     args.reference_output.parent.mkdir(parents=True,exist_ok=True)
                     shutil.copyfile(profile['reference_audio_path'],args.reference_output)
-                api('voices/'+profile['id']+'/select',{})
+                api('voices/'+profile['id']+'/select',method='POST')
                 if not args.headless:
                     job=api('jobs',{'text':'The morning is quiet and the words are clear.','queue_policy':'append'})
                     def generated():
@@ -102,7 +120,7 @@ def main():
                 api('voices/discovery',{'sample_text':sample,'language':'en','candidate_count':2})
                 time.sleep(2) # Let the real worker start inference before cancellation.
                 cancel_start=time.monotonic()
-                api('voices/discovery/cancel',{})
+                api('voices/discovery/cancel',method='POST')
                 cancelled=until(lambda:(snapshot if (snapshot:=api('voices/discovery'))['state']=='cancelled' else None))
                 cancellation_seconds=time.monotonic()-cancel_start
                 assert cancellation_seconds<10,'cancellation did not interrupt the worker promptly'
@@ -114,6 +132,12 @@ def main():
             except Exception:
                 log.flush();log.seek(0);print(log.read()[-6000:]);raise
             finally:
+                if service.poll() is None and (root/'api-token').exists():
+                    try:
+                        req=urllib.request.Request(f'http://127.0.0.1:{port}/v1/voices/discovery/cancel',data=b'',method='POST',
+                            headers={'Authorization':'Bearer '+(root/'api-token').read_text().strip()})
+                        with urllib.request.urlopen(req,timeout=2):pass
+                    except Exception:pass
                 service.terminate()
                 try:service.wait(timeout=10)
                 except subprocess.TimeoutExpired:service.kill();service.wait()

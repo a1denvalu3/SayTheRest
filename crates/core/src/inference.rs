@@ -1,7 +1,8 @@
 use crate::qwen_runtime::QwenRuntimeManager;
 use crate::{
-    CudaDevice, EngineConfig, ResidentQwenEngine, ResidentSherpaEngine, SherpaOnnxEngine,
-    SynthesisRequest, TorchFlavor, TtsEngine,
+    CudaDevice, EngineConfig, QwenGenerationOptions, ResidentQwenEngine, ResidentSherpaEngine,
+    SherpaOnnxEngine, SynthesisRequest, TorchFlavor, TtsEngine, WorkerErrorKind,
+    WorkerSynthesisError, qwen_onnx::NativeSynthesisError,
 };
 use anyhow::{Context, Result, bail};
 use bzip2::read::BzDecoder;
@@ -450,13 +451,77 @@ impl Backend {
     }
 }
 
+const MAX_GENERATION_RETRIES: usize = 1;
+const MAX_CONSECUTIVE_GPU_FAILURES: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SynthesisFailure {
+    GenerationRetryable,
+    InvalidRequest,
+    DeviceOrRuntime,
+}
+
+fn classify_worker_error_kind(kind: WorkerErrorKind, message: &str) -> SynthesisFailure {
+    match kind {
+        WorkerErrorKind::GenerationLimit | WorkerErrorKind::EmptySpeech => {
+            SynthesisFailure::GenerationRetryable
+        }
+        WorkerErrorKind::InvalidRequest => SynthesisFailure::InvalidRequest,
+        WorkerErrorKind::Runtime => match WorkerErrorKind::infer_from_message(message) {
+            WorkerErrorKind::GenerationLimit | WorkerErrorKind::EmptySpeech => {
+                SynthesisFailure::GenerationRetryable
+            }
+            WorkerErrorKind::InvalidRequest => SynthesisFailure::InvalidRequest,
+            WorkerErrorKind::Runtime => SynthesisFailure::DeviceOrRuntime,
+        },
+    }
+}
+
+fn classify_synthesis_error(error: &anyhow::Error) -> SynthesisFailure {
+    if let Some(worker_error) = error.downcast_ref::<WorkerSynthesisError>() {
+        return classify_worker_error_kind(worker_error.kind, &worker_error.detail);
+    }
+    if let Some(native_error) = error.downcast_ref::<NativeSynthesisError>() {
+        return classify_worker_error_kind(native_error.kind, &native_error.message);
+    }
+    classify_worker_error_kind(WorkerErrorKind::Runtime, &format!("{error:#}"))
+}
+
+fn retry_generation_options(
+    original: Option<&QwenGenerationOptions>,
+    attempt: usize,
+) -> Option<QwenGenerationOptions> {
+    let options = original?;
+    let mut next = options.clone();
+    if let Some(seed) = options.seed {
+        // Keep u32 seeds within u32 so PyTorch workers accept them, and use a
+        // large odd stride so retries do not collide with nearby sequential seeds.
+        let stride = (attempt as u64).wrapping_mul(0x9E37_79B9);
+        next.seed = Some(if seed <= u64::from(u32::MAX) {
+            u64::from((seed as u32).wrapping_add(stride as u32))
+        } else {
+            seed.wrapping_add(stride)
+        });
+    }
+    Some(next)
+}
+
+#[derive(Clone)]
+struct PreferredGpu {
+    config: EngineConfig,
+    environment: Vec<(OsString, OsString)>,
+}
+
 struct EngineState {
     backend: Option<Backend>,
     device: InferenceDevice,
+    retry_gpu_on_next: bool,
+    consecutive_gpu_failures: u32,
 }
 
 pub struct ManagedEngine {
     state: Mutex<EngineState>,
+    preferred_gpu: Option<PreferredGpu>,
     cpu_config: EngineConfig,
     startup_ms: f64,
 }
@@ -488,15 +553,22 @@ impl ManagedEngine {
         {
             cpu.python = selected.python.clone();
         }
-        let (backend, mut device) = match Backend::load(&prepared, environment) {
-            Ok(loaded) => loaded,
-            Err(error) if prepared.provider() != "cpu" => {
-                let (backend, mut info) = Backend::load(&cpu_config, Vec::new())?;
-                info.fallback_reason = Some(format!("GPU initialization failed: {error:#}"));
-                (backend, info)
-            }
-            Err(error) => return Err(error),
-        };
+        let (backend, mut device, preferred_gpu) =
+            match Backend::load(&prepared, environment.clone()) {
+                Ok((backend, device)) => {
+                    let preferred_gpu = (device.provider != "cpu").then(|| PreferredGpu {
+                        config: prepared.clone(),
+                        environment,
+                    });
+                    (backend, device, preferred_gpu)
+                }
+                Err(error) if prepared.provider() != "cpu" => {
+                    let (backend, mut info) = Backend::load(&cpu_config, Vec::new())?;
+                    info.fallback_reason = Some(format!("GPU initialization failed: {error:#}"));
+                    (backend, info, None)
+                }
+                Err(error) => return Err(error),
+            };
         if device.fallback_reason.is_none() {
             device.fallback_reason = fallback;
         }
@@ -517,7 +589,10 @@ impl ManagedEngine {
             state: Mutex::new(EngineState {
                 backend: Some(backend),
                 device,
+                retry_gpu_on_next: false,
+                consecutive_gpu_failures: 0,
             }),
+            preferred_gpu,
             cpu_config,
             startup_ms: started.elapsed().as_secs_f64() * 1000.0,
         })
@@ -602,74 +677,175 @@ impl ManagedEngine {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
-        // Keep the path reserved, but close its handle before another process
-        // writes/replaces it (especially important on Windows).
-        let pending = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
-        let bounded = SynthesisRequest {
-            output: pending.as_ref(),
-            ..request.clone()
-        };
         let mut state = self.state.lock().unwrap();
-        if state.backend.is_none() {
-            let (backend, mut device) = Backend::load(&self.cpu_config, Vec::new())?;
-            device.fallback_reason = state.device.fallback_reason.clone().or_else(|| {
-                (state.device.provider != "cpu")
-                    .then(|| "Previous inference failed; reloaded on CPU.".into())
-            });
-            state.device = device;
-            state.backend = Some(backend);
-        }
-        let mut delivered = false;
-        let result = state
-            .backend
-            .as_mut()
-            .context("inference engine unavailable")?
-            .synthesize_with_sink(&bounded, cancelled, &mut sink, &mut delivered)
-            .and_then(|()| {
-                anyhow::ensure!(
-                    crate::wav_duration_seconds(pending.as_ref())? > 0.0,
-                    "inference generated empty audio"
-                );
-                Ok(())
-            });
-        if let Err(error) = result {
-            if delivered
-                || state.device.provider == "cpu"
-                || cancelled.is_some_and(|cancelled| cancelled.load(Ordering::Relaxed))
+        if state.retry_gpu_on_next {
+            state.retry_gpu_on_next = false;
+            if self.preferred_gpu.is_some()
+                && state.consecutive_gpu_failures < MAX_CONSECUTIVE_GPU_FAILURES
             {
+                // Drop temporary CPU weights before re-allocating the GPU model.
                 state.backend = None;
-                return Err(error);
             }
-            let reason = format!("GPU inference failed; using CPU: {error:#}");
-            eprintln!("{reason}");
-            // Drop GPU tensors before allocating the CPU model.
-            state.backend = None;
-            let (backend, mut device) = Backend::load(&self.cpu_config, Vec::new())?;
-            device.fallback_reason = Some(reason);
-            state.backend = Some(backend);
-            state.device = device;
-            state.backend.as_mut().unwrap().synthesize_with_sink(
-                &bounded,
-                cancelled,
-                &mut sink,
-                &mut delivered,
-            )?;
-            anyhow::ensure!(
-                crate::wav_duration_seconds(pending.as_ref())? > 0.0,
-                "inference generated empty audio"
-            );
         }
-        // Publish only successful complete audio, including after GPU fallback.
-        pending
-            .persist(request.output)
-            .map_err(|error| error.error)?;
-        Ok(())
+        if state.backend.is_none() {
+            if let Some(gpu) = &self.preferred_gpu
+                && state.consecutive_gpu_failures < MAX_CONSECUTIVE_GPU_FAILURES
+            {
+                match Backend::load(&gpu.config, gpu.environment.clone()) {
+                    Ok((backend, device)) => {
+                        state.device = device;
+                        state.backend = Some(backend);
+                    }
+                    Err(error) => {
+                        state.consecutive_gpu_failures = MAX_CONSECUTIVE_GPU_FAILURES;
+                        let (backend, mut device) = Backend::load(&self.cpu_config, Vec::new())?;
+                        device.fallback_reason =
+                            Some(format!("GPU initialization failed: {error:#}"));
+                        state.device = device;
+                        state.backend = Some(backend);
+                    }
+                }
+            } else {
+                let (backend, mut device) = Backend::load(&self.cpu_config, Vec::new())?;
+                device.fallback_reason = state.device.fallback_reason.clone().or_else(|| {
+                    (state.device.provider != "cpu")
+                        .then(|| "Previous inference failed; reloaded on CPU.".into())
+                });
+                state.device = device;
+                state.backend = Some(backend);
+            }
+        }
+        let mut generation_override = None;
+        for attempt in 0..=MAX_GENERATION_RETRIES {
+            // Keep the path reserved, but close its handle before another process
+            // writes/replaces it (especially important on Windows).
+            let pending = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+            let bounded = SynthesisRequest {
+                generation: generation_override.as_ref().or(request.generation),
+                output: pending.as_ref(),
+                ..request.clone()
+            };
+            let mut delivered = false;
+            let result = state
+                .backend
+                .as_mut()
+                .context("inference engine unavailable")?
+                .synthesize_with_sink(&bounded, cancelled, &mut sink, &mut delivered)
+                .and_then(|()| {
+                    anyhow::ensure!(
+                        crate::wav_duration_seconds(pending.as_ref())? > 0.0,
+                        "inference generated empty audio"
+                    );
+                    Ok(())
+                });
+            match result {
+                Ok(()) => {
+                    if state.device.provider != "cpu" {
+                        state.consecutive_gpu_failures = 0;
+                        state.retry_gpu_on_next = false;
+                    }
+                    pending
+                        .persist(request.output)
+                        .map_err(|error| error.error)?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    if cancelled.is_some_and(|cancelled| cancelled.load(Ordering::Relaxed)) {
+                        state.backend = None;
+                        return Err(error);
+                    }
+                    match classify_synthesis_error(&error) {
+                        SynthesisFailure::GenerationRetryable => {
+                            if !delivered && attempt < MAX_GENERATION_RETRIES {
+                                eprintln!(
+                                    "Retrying synthesis on {} after generation failure: {error:#}",
+                                    state.device.device
+                                );
+                                generation_override =
+                                    retry_generation_options(request.generation, attempt + 1);
+                                continue;
+                            }
+                            return Err(error);
+                        }
+                        SynthesisFailure::InvalidRequest => {
+                            return Err(error);
+                        }
+                        SynthesisFailure::DeviceOrRuntime => {
+                            if delivered || state.device.provider == "cpu" {
+                                if state.device.provider != "cpu" {
+                                    state.consecutive_gpu_failures =
+                                        state.consecutive_gpu_failures.saturating_add(1);
+                                }
+                                state.backend = None;
+                                return Err(error);
+                            }
+                            state.consecutive_gpu_failures =
+                                state.consecutive_gpu_failures.saturating_add(1);
+                            let reason = format!("GPU inference failed; using CPU: {error:#}");
+                            eprintln!("{reason}");
+                            // Drop GPU tensors before allocating the CPU model.
+                            state.backend = None;
+                            let (backend, mut device) =
+                                Backend::load(&self.cpu_config, Vec::new())?;
+                            device.fallback_reason = Some(reason);
+                            state.backend = Some(backend);
+                            state.device = device;
+                            state.retry_gpu_on_next = self.preferred_gpu.is_some()
+                                && state.consecutive_gpu_failures < MAX_CONSECUTIVE_GPU_FAILURES;
+                            let fallback_pending =
+                                tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+                            let fallback_request = SynthesisRequest {
+                                output: fallback_pending.as_ref(),
+                                ..request.clone()
+                            };
+                            let fallback_result = state
+                                .backend
+                                .as_mut()
+                                .unwrap()
+                                .synthesize_with_sink(
+                                    &fallback_request,
+                                    cancelled,
+                                    &mut sink,
+                                    &mut delivered,
+                                )
+                                .and_then(|()| {
+                                    anyhow::ensure!(
+                                        crate::wav_duration_seconds(fallback_pending.as_ref())?
+                                            > 0.0,
+                                        "inference generated empty audio"
+                                    );
+                                    Ok(())
+                                });
+                            if let Err(fallback_error) = fallback_result {
+                                if cancelled
+                                    .is_some_and(|cancelled| cancelled.load(Ordering::Relaxed))
+                                    || matches!(
+                                        classify_synthesis_error(&fallback_error),
+                                        SynthesisFailure::DeviceOrRuntime
+                                    )
+                                {
+                                    state.backend = None;
+                                }
+                                return Err(fallback_error);
+                            }
+                            // Publish only successful complete audio, including after GPU fallback.
+                            fallback_pending
+                                .persist(request.output)
+                                .map_err(|error| error.error)?;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        unreachable!("synthesis retry loop always returns")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::{Qwen3TtsConfig, Qwen3TtsMode};
 
     #[test]
@@ -964,7 +1140,9 @@ for line in sys.stdin:
         let engine = ManagedEngine::load(&config, &runtime, true).unwrap();
         assert_eq!(engine.device().provider, "cuda");
         let output = directory.path().join("speech.wav");
-        for _ in 0..2 {
+        // Job 1 fails on GPU and falls back to CPU; job 2 tries GPU once more
+        // in case job 1 was transient, fails again, and job 3 stays on CPU.
+        for _ in 0..3 {
             engine
                 .synthesize(&SynthesisRequest {
                     generation: None,
@@ -988,7 +1166,441 @@ for line in sys.stdin:
         );
         assert_eq!(
             fs::read_to_string(directory.path().join("starts")).unwrap(),
-            "auto\ncpu\n"
+            "auto\ncpu\nauto\ncpu\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fake_native_qwen_gpu(directory: &Path, script: &str) -> (EngineConfig, InferenceRuntime) {
+        use std::os::unix::fs::PermissionsExt;
+        let worker = directory.join("native-worker");
+        fs::write(&worker, script).unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+        let library = directory.join("runtime");
+        fs::write(&library, []).unwrap();
+        let config = EngineConfig::Qwen3TtsOnnx(crate::QwenOnnxConfig {
+            worker,
+            model: directory.into(),
+            runtime: Some(library),
+            device: "auto".into(),
+            precision: "int4".into(),
+            num_threads: 4,
+            language: "Auto".into(),
+        });
+        let mut runtime = InferenceRuntime::new(directory);
+        runtime.cuda = Some(CudaDevice {
+            driver_version: 12060,
+            count: 1,
+        });
+        (config, runtime)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generation_limit_retries_on_same_gpu_with_different_seed_without_cpu_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, runtime) = fake_native_qwen_gpu(
+            directory.path(),
+            r#"#!/usr/bin/python3
+import json, pathlib, sys, wave
+device = sys.argv[sys.argv.index('--device') + 1]
+root = pathlib.Path(sys.argv[sys.argv.index('--model') + 1])
+with (root / 'starts').open('a') as out:
+    out.write(device + '\n')
+print(json.dumps({'ready': True, 'device': 'cuda:0' if device == 'cuda' else 'cpu', 'dtype': 'float32', 'backend': 'qwen3-tts-onnx', 'quantization': 'int4'}), flush=True)
+attempt = 0
+for line in sys.stdin:
+    request = json.loads(line)
+    attempt += 1
+    with (root / 'seeds').open('a') as out:
+        out.write(json.dumps(request.get('seed')) + '\n')
+    if attempt == 1:
+        print(json.dumps({'ok': False, 'error': 'Qwen reached its generation limit before finishing; use a shorter text chunk', 'error_kind': 'generation_limit'}), flush=True)
+        continue
+    with wave.open(request['output'], 'wb') as wav:
+        wav.setparams((1, 2, 24000, 0, 'NONE', 'NONE'))
+        wav.writeframes(b'\0\0' * 240)
+    print(json.dumps({'ok': True}), flush=True)
+"#,
+        );
+        let engine = ManagedEngine::load(&config, &runtime, true).unwrap();
+        assert_eq!(engine.device().provider, "cuda");
+        let output = directory.path().join("speech.wav");
+        let options = QwenGenerationOptions {
+            seed: Some(417),
+            max_new_tokens: Some(1024),
+            sampling: crate::QwenSamplingOptions::default(),
+        };
+        engine
+            .synthesize(&SynthesisRequest {
+                generation: Some(&options),
+                text: "A short sentence.",
+                output: &output,
+                reference_audio: None,
+                reference_text: None,
+                speaking_pace: 1.0,
+            })
+            .unwrap();
+        assert!(crate::wav_duration_seconds(&output).unwrap() > 0.0);
+        assert_eq!(engine.device().provider, "cuda");
+        assert!(engine.device().fallback_reason.is_none());
+        assert_eq!(
+            fs::read_to_string(directory.path().join("starts")).unwrap(),
+            "cuda\n"
+        );
+        let seeds: Vec<Option<u64>> = fs::read_to_string(directory.path().join("seeds"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(seeds.len(), 2);
+        assert_eq!(seeds[0], Some(417));
+        assert_ne!(seeds[1], Some(417));
+        assert!(seeds[1].is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repeated_generation_limit_errors_keep_gpu_loaded_without_cpu_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, runtime) = fake_native_qwen_gpu(
+            directory.path(),
+            r#"#!/usr/bin/python3
+import json, pathlib, sys, wave
+device = sys.argv[sys.argv.index('--device') + 1]
+root = pathlib.Path(sys.argv[sys.argv.index('--model') + 1])
+with (root / 'starts').open('a') as out:
+    out.write(device + '\n')
+print(json.dumps({'ready': True, 'device': 'cuda:0' if device == 'cuda' else 'cpu', 'dtype': 'float32', 'backend': 'qwen3-tts-onnx', 'quantization': 'int4'}), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    with (root / 'calls').open('a') as out:
+        out.write(request['text'] + '\n')
+    if request['text'] == 'always hit limit':
+        # Omit error_kind to verify message-based classification fallback too.
+        print(json.dumps({'ok': False, 'error': 'Qwen reached its generation limit before finishing; use a shorter text chunk'}), flush=True)
+        continue
+    with wave.open(request['output'], 'wb') as wav:
+        wav.setparams((1, 2, 24000, 0, 'NONE', 'NONE'))
+        wav.writeframes(b'\0\0' * 240)
+    print(json.dumps({'ok': True}), flush=True)
+"#,
+        );
+        let engine = ManagedEngine::load(&config, &runtime, true).unwrap();
+        let output = directory.path().join("speech.wav");
+        let err = engine
+            .synthesize(&SynthesisRequest {
+                generation: None,
+                text: "always hit limit",
+                output: &output,
+                reference_audio: None,
+                reference_text: None,
+                speaking_pace: 1.0,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("generation limit"));
+        assert_eq!(engine.device().provider, "cuda");
+        assert!(engine.device().fallback_reason.is_none());
+        assert_eq!(
+            fs::read_to_string(directory.path().join("starts")).unwrap(),
+            "cuda\n"
+        );
+        engine
+            .synthesize(&SynthesisRequest {
+                generation: None,
+                text: "next sentence succeeds",
+                output: &output,
+                reference_audio: None,
+                reference_text: None,
+                speaking_pace: 1.0,
+            })
+            .unwrap();
+        assert_eq!(engine.device().provider, "cuda");
+        assert_eq!(
+            fs::read_to_string(directory.path().join("starts")).unwrap(),
+            "cuda\n"
+        );
+        assert_eq!(
+            fs::read_to_string(directory.path().join("calls")).unwrap(),
+            "always hit limit\nalways hit limit\nnext sentence succeeds\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn streaming_generation_limit_after_delivered_audio_keeps_gpu_loaded_without_replay() {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, runtime) = fake_native_qwen_gpu(
+            directory.path(),
+            r#"#!/usr/bin/python3
+import json, pathlib, sys, wave
+device = sys.argv[sys.argv.index('--device') + 1]
+root = pathlib.Path(sys.argv[sys.argv.index('--model') + 1])
+with (root / 'starts').open('a') as out:
+    out.write(device + '\n')
+print(json.dumps({'ready': True, 'device': 'cuda:0' if device == 'cuda' else 'cpu', 'dtype': 'float32', 'backend': 'qwen3-tts-onnx', 'quantization': 'int4'}), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    if request.get('stream'):
+        print(json.dumps({'audio': {'sample_rate': 24000, 'samples': [0.2] * 160}}), flush=True)
+    if request['text'] == 'stream limit':
+        print(json.dumps({'ok': False, 'error': 'Qwen reached its generation limit before finishing; use a shorter text chunk', 'error_kind': 'generation_limit'}), flush=True)
+        continue
+    with wave.open(request['output'], 'wb') as wav:
+        wav.setparams((1, 2, 24000, 0, 'NONE', 'NONE'))
+        wav.writeframes(b'\0\0' * 240)
+    print(json.dumps({'ok': True}), flush=True)
+"#,
+        );
+        let engine = ManagedEngine::load(&config, &runtime, true).unwrap();
+        let output = directory.path().join("speech.wav");
+        let mut frames = 0;
+        let err = engine
+            .synthesize_streaming(
+                &SynthesisRequest {
+                    generation: None,
+                    text: "stream limit",
+                    output: &output,
+                    reference_audio: None,
+                    reference_text: None,
+                    speaking_pace: 1.0,
+                },
+                None,
+                &mut |samples, _| {
+                    frames += samples.len();
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("generation limit"));
+        assert_eq!(frames, 160);
+        assert_eq!(engine.device().provider, "cuda");
+        assert!(engine.device().fallback_reason.is_none());
+        // Follow-up job reuses the exact same warm CUDA worker.
+        engine
+            .synthesize_streaming(
+                &SynthesisRequest {
+                    generation: None,
+                    text: "follow up",
+                    output: &output,
+                    reference_audio: None,
+                    reference_text: None,
+                    speaking_pace: 1.0,
+                },
+                None,
+                &mut |_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(engine.device().provider, "cuda");
+        assert_eq!(
+            fs::read_to_string(directory.path().join("starts")).unwrap(),
+            "cuda\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_off_gpu_runtime_failure_falls_back_to_cpu_then_recovers_gpu_on_next_job() {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, runtime) = fake_native_qwen_gpu(
+            directory.path(),
+            r#"#!/usr/bin/python3
+import json, pathlib, sys, wave
+device = sys.argv[sys.argv.index('--device') + 1]
+root = pathlib.Path(sys.argv[sys.argv.index('--model') + 1])
+with (root / 'starts').open('a') as out:
+    out.write(device + '\n')
+print(json.dumps({'ready': True, 'device': 'cuda:0' if device == 'cuda' else 'cpu', 'dtype': 'float32', 'backend': 'qwen3-tts-onnx', 'quantization': 'int4'}), flush=True)
+flag = root / 'failed-once'
+for line in sys.stdin:
+    request = json.loads(line)
+    if device == 'cuda' and not flag.exists():
+        flag.write_text('1')
+        print(json.dumps({'ok': False, 'error': 'CUDA error: out of memory', 'error_kind': 'runtime'}), flush=True)
+        continue
+    with wave.open(request['output'], 'wb') as wav:
+        wav.setparams((1, 2, 24000, 0, 'NONE', 'NONE'))
+        wav.writeframes(b'\0\0' * 240)
+    print(json.dumps({'ok': True}), flush=True)
+"#,
+        );
+        let engine = ManagedEngine::load(&config, &runtime, true).unwrap();
+        assert_eq!(engine.device().provider, "cuda");
+        let output = directory.path().join("speech.wav");
+        // Job 1 hits a transient CUDA error and falls back to CPU.
+        engine
+            .synthesize(&SynthesisRequest {
+                generation: None,
+                text: "job 1",
+                output: &output,
+                reference_audio: None,
+                reference_text: None,
+                speaking_pace: 1.0,
+            })
+            .unwrap();
+        assert_eq!(engine.device().provider, "cpu");
+        assert!(
+            engine
+                .device()
+                .fallback_reason
+                .as_deref()
+                .unwrap()
+                .contains("out of memory")
+        );
+        // Job 2 retries GPU and recovers back to CUDA.
+        engine
+            .synthesize(&SynthesisRequest {
+                generation: None,
+                text: "job 2",
+                output: &output,
+                reference_audio: None,
+                reference_text: None,
+                speaking_pace: 1.0,
+            })
+            .unwrap();
+        assert_eq!(engine.device().provider, "cuda");
+        assert!(engine.device().fallback_reason.is_none());
+        // Job 3 reuses the recovered warm CUDA worker.
+        engine
+            .synthesize(&SynthesisRequest {
+                generation: None,
+                text: "job 3",
+                output: &output,
+                reference_audio: None,
+                reference_text: None,
+                speaking_pace: 1.0,
+            })
+            .unwrap();
+        assert_eq!(engine.device().provider, "cuda");
+        assert_eq!(
+            fs::read_to_string(directory.path().join("starts")).unwrap(),
+            "cuda\ncpu\ncuda\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancelled_gpu_synthesis_reloads_gpu_instead_of_falling_back_to_cpu() {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, runtime) = fake_native_qwen_gpu(
+            directory.path(),
+            r#"#!/usr/bin/python3
+import json, pathlib, sys, time, wave
+device = sys.argv[sys.argv.index('--device') + 1]
+root = pathlib.Path(sys.argv[sys.argv.index('--model') + 1])
+with (root / 'starts').open('a') as out:
+    out.write(device + '\n')
+print(json.dumps({'ready': True, 'device': 'cuda:0' if device == 'cuda' else 'cpu', 'dtype': 'float32', 'backend': 'qwen3-tts-onnx', 'quantization': 'int4'}), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    if request['text'] == 'slow':
+        time.sleep(60)
+    with wave.open(request['output'], 'wb') as wav:
+        wav.setparams((1, 2, 24000, 0, 'NONE', 'NONE'))
+        wav.writeframes(b'\0\0' * 240)
+    print(json.dumps({'ok': True}), flush=True)
+"#,
+        );
+        let engine = ManagedEngine::load(&config, &runtime, true).unwrap();
+        let output = directory.path().join("speech.wav");
+        let cancelled = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(80));
+                cancelled.store(true, Ordering::Relaxed);
+            });
+            let err = engine
+                .synthesize_cancellable(
+                    &SynthesisRequest {
+                        generation: None,
+                        text: "slow",
+                        output: &output,
+                        reference_audio: None,
+                        reference_text: None,
+                        speaking_pace: 1.0,
+                    },
+                    Some(&cancelled),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("cancelled"));
+        });
+        engine
+            .synthesize(&SynthesisRequest {
+                generation: None,
+                text: "fast",
+                output: &output,
+                reference_audio: None,
+                reference_text: None,
+                speaking_pace: 1.0,
+            })
+            .unwrap();
+        assert_eq!(engine.device().provider, "cuda");
+        assert!(engine.device().fallback_reason.is_none());
+        assert_eq!(
+            fs::read_to_string(directory.path().join("starts")).unwrap(),
+            "cuda\ncuda\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn invalid_request_errors_do_not_retry_or_fall_back_to_cpu() {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, runtime) = fake_native_qwen_gpu(
+            directory.path(),
+            r#"#!/usr/bin/python3
+import json, pathlib, sys, wave
+device = sys.argv[sys.argv.index('--device') + 1]
+root = pathlib.Path(sys.argv[sys.argv.index('--model') + 1])
+with (root / 'starts').open('a') as out:
+    out.write(device + '\n')
+print(json.dumps({'ready': True, 'device': 'cuda:0' if device == 'cuda' else 'cpu', 'dtype': 'float32', 'backend': 'qwen3-tts-onnx', 'quantization': 'int4'}), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    with (root / 'calls').open('a') as out:
+        out.write(request['text'] + '\n')
+    if request['text'] == 'bad input':
+        print(json.dumps({'ok': False, 'error': 'native model has no token for the selected language', 'error_kind': 'invalid_request'}), flush=True)
+        continue
+    with wave.open(request['output'], 'wb') as wav:
+        wav.setparams((1, 2, 24000, 0, 'NONE', 'NONE'))
+        wav.writeframes(b'\0\0' * 240)
+    print(json.dumps({'ok': True}), flush=True)
+"#,
+        );
+        let engine = ManagedEngine::load(&config, &runtime, true).unwrap();
+        let output = directory.path().join("speech.wav");
+        let err = engine
+            .synthesize(&SynthesisRequest {
+                generation: None,
+                text: "bad input",
+                output: &output,
+                reference_audio: None,
+                reference_text: None,
+                speaking_pace: 1.0,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("selected language"));
+        assert_eq!(engine.device().provider, "cuda");
+        assert!(engine.device().fallback_reason.is_none());
+        engine
+            .synthesize(&SynthesisRequest {
+                generation: None,
+                text: "good input",
+                output: &output,
+                reference_audio: None,
+                reference_text: None,
+                speaking_pace: 1.0,
+            })
+            .unwrap();
+        assert_eq!(engine.device().provider, "cuda");
+        assert_eq!(
+            fs::read_to_string(directory.path().join("starts")).unwrap(),
+            "cuda\n"
+        );
+        assert_eq!(
+            fs::read_to_string(directory.path().join("calls")).unwrap(),
+            "bad input\ngood input\n"
         );
     }
 

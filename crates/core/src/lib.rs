@@ -28,7 +28,9 @@ pub use engine::{
     TtsEngine,
 };
 pub use inference::{InferenceDevice, InferenceRuntime, ManagedEngine};
-pub use qwen::{ResidentQwenEngine, ResidentSpeechWorker};
+pub use qwen::{
+    ResidentQwenEngine, ResidentSpeechWorker, WorkerErrorKind, WorkerSynthesisError,
+};
 pub use resident::ResidentSherpaEngine;
 pub use text::{CleanedText, TextCleaningOptions, clean_text};
 pub use wav::wav_duration_seconds;
