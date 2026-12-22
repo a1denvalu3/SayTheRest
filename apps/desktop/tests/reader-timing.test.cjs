@@ -46,3 +46,15 @@ test('total duration reflects source generation and stays independent of playbac
   assert.ok(timing.estimatedDuration('Words '.repeat(20),[],1,false)>1);
   assert.equal(timing.estimatedDuration('',[],0,false),0);
 });
+
+test('blockStartWordIndices marks the first word of each subsequent speech block',()=>{
+  const words=timing.tokenize('One two. Three four. Five six.');
+  const chunks=[
+    {text_start:0,text_end:8,audio_start_seconds:0,audio_end_seconds:1},
+    {text_start:9,text_end:20,audio_start_seconds:1.2,audio_end_seconds:2.4},
+    {text_start:21,text_end:30,audio_start_seconds:2.9,audio_end_seconds:4.0},
+  ];
+  const starts=timing.blockStartWordIndices(words,chunks);
+  assert.deepEqual(Array.from(starts.entries()),[[2,2],[4,3]]);
+  assert.equal(timing.blockStartWordIndices(words,chunks.slice(0,1)).size,0);
+});

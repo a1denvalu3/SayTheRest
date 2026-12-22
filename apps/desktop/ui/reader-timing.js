@@ -63,7 +63,21 @@
     return Math.max(generatedDuration, characters / rate);
   }
 
-  const api = {tokenize, timings, activeWord, estimatedDuration};
+  function blockStartWordIndices(words, chunks = []) {
+    const starts = new Map();
+    if (!words.length || chunks.length < 2) return starts;
+    let wordIndex = 0;
+    for (let blockIndex = 1; blockIndex < chunks.length; blockIndex++) {
+      const chunk = chunks[blockIndex];
+      while (wordIndex < words.length && words[wordIndex].start < chunk.text_start) wordIndex++;
+      if (wordIndex < words.length && words[wordIndex].start < chunk.text_end) {
+        starts.set(wordIndex, blockIndex + 1);
+      }
+    }
+    return starts;
+  }
+
+  const api = {tokenize, timings, activeWord, estimatedDuration, blockStartWordIndices};
   root.SayItReaderTiming = api;
   if (typeof module !== 'undefined') module.exports = api;
 })(typeof window === 'undefined' ? globalThis : window);

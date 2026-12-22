@@ -332,8 +332,11 @@ impl ServiceState {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         loop {
             interval.tick().await;
-            let timeout =
-                Duration::from_secs(self.inner.read().await.settings.model_unload_delay_seconds);
+            let delay_seconds = self.inner.read().await.settings.model_unload_delay_seconds;
+            if delay_seconds == 0 {
+                continue;
+            }
+            let timeout = Duration::from_secs(delay_seconds);
             let Ok(mut resident) = self.resident_engine.try_lock() else {
                 continue;
             };
@@ -409,6 +412,9 @@ impl ServiceState {
             prefer_gpu,
             rate,
             volume,
+            chunk_character_target,
+            chunk_delay_seconds,
+            paragraph_pause_seconds,
         ) = {
             let inner = self.inner.read().await;
             let voice = job
@@ -440,6 +446,9 @@ impl ServiceState {
                 inner.settings.compute_device != "cpu",
                 inner.settings.playback_rate,
                 inner.settings.volume,
+                inner.settings.chunk_character_target,
+                inner.settings.chunk_delay_seconds,
+                inner.settings.paragraph_pause_seconds,
             )
         };
         let generation = generation.or_else(|| voice_modes::generation_defaults(job.voice_mode));
@@ -512,12 +521,14 @@ impl ServiceState {
                     tempfile::NamedTempFile::new_in(output.parent().unwrap())?.into_temp_path();
                 let mut archive = None;
                 let mut archive_rate = None;
-                let blocks = if job.voice_mode == VoiceSynthesisMode::RandomPerParagraph {
-                    speech_blocks::paragraph_blocks(&text, 160)
+                let blocks = if job.voice_mode == VoiceSynthesisMode::RandomPerParagraph
+                    || paragraph_pause_seconds > 0.0
+                {
+                    speech_blocks::paragraph_blocks(&text, chunk_character_target)
                 } else {
-                    speech_blocks::speech_blocks(&text, 160)
+                    speech_blocks::speech_blocks(&text, chunk_character_target)
                 };
-                for block in blocks {
+                for (index, block) in blocks.iter().enumerate() {
                     anyhow::ensure!(
                         !cancelled.load(Ordering::Relaxed),
                         "speech generation cancelled"
@@ -571,6 +582,23 @@ impl ServiceState {
                         },
                     )?;
                     player.text_block(job.id, block.start, block.end, true)?;
+                    if let (Some(next), Some(sample_rate), Some(writer)) =
+                        (blocks.get(index + 1), archive_rate, archive.as_mut())
+                    {
+                        let pause = speech_blocks::pause_between_blocks(
+                            block,
+                            next,
+                            chunk_delay_seconds,
+                            paragraph_pause_seconds,
+                        );
+                        write_pause_silence(
+                            writer,
+                            sample_rate,
+                            pause,
+                            &cancelled,
+                            &mut |silence| player.append(job.id, sample_rate, silence),
+                        )?;
+                    }
                 }
                 archive
                     .context("inference generated empty audio")?
@@ -1542,11 +1570,56 @@ async fn update_settings(
     }
     if update
         .model_unload_delay_seconds
-        .is_some_and(|value| !(30..=86_400).contains(&value))
+        .is_some_and(|value| value != 0 && !(30..=86_400).contains(&value))
     {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
-            "model timeout must be between 30 seconds and 24 hours".into(),
+            "model timeout must be 0 (never) or between 30 seconds and 24 hours".into(),
+        ));
+    }
+    if update
+        .rewind_interval_seconds
+        .is_some_and(|value| ![5, 10, 15, 30].contains(&value))
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "rewind interval must be 5, 10, 15, or 30 seconds".into(),
+        ));
+    }
+    if update
+        .forward_interval_seconds
+        .is_some_and(|value| ![10, 15, 30, 60].contains(&value))
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "forward interval must be 10, 15, 30, or 60 seconds".into(),
+        ));
+    }
+    if update
+        .chunk_character_target
+        .is_some_and(|value| !(1..=2_000).contains(&value))
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "text block size must be between 1 and 2,000 characters".into(),
+        ));
+    }
+    if update
+        .chunk_delay_seconds
+        .is_some_and(|value| !value.is_finite() || !(0.0..=2.0).contains(&value))
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "delay between blocks must be between 0.0 and 2.0 seconds".into(),
+        ));
+    }
+    if update
+        .paragraph_pause_seconds
+        .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "pause between paragraphs must be between 0.0 and 1.0 seconds".into(),
         ));
     }
     if update
@@ -1607,6 +1680,24 @@ async fn update_settings(
     }
     if let Some(value) = update.text_cleaning {
         inner.settings.text_cleaning = value;
+    }
+    if let Some(value) = update.rewind_interval_seconds {
+        inner.settings.rewind_interval_seconds = value;
+    }
+    if let Some(value) = update.forward_interval_seconds {
+        inner.settings.forward_interval_seconds = value;
+    }
+    if let Some(value) = update.chunk_character_target {
+        inner.settings.chunk_character_target = value;
+    }
+    if let Some(value) = update.chunk_delay_seconds {
+        inner.settings.chunk_delay_seconds = value;
+    }
+    if let Some(value) = update.paragraph_pause_seconds {
+        inner.settings.paragraph_pause_seconds = value;
+    }
+    if let Some(value) = update.show_block_separators {
+        inner.settings.show_block_separators = value;
     }
     let settings = inner.settings.clone();
     drop(inner);
@@ -2860,6 +2951,36 @@ fn analyze_and_trim_voice(
         quality_score: score,
         issues,
     })
+}
+
+fn write_pause_silence<W: std::io::Write + std::io::Seek>(
+    archive: &mut hound::WavWriter<W>,
+    sample_rate: u32,
+    pause_seconds: f64,
+    cancelled: &AtomicBool,
+    append_player: &mut impl FnMut(&[f32]) -> Result<()>,
+) -> Result<()> {
+    if !pause_seconds.is_finite() || pause_seconds <= 0.0 || sample_rate == 0 {
+        return Ok(());
+    }
+    let mut remaining = (sample_rate as f64 * pause_seconds).round() as usize;
+    if remaining == 0 {
+        return Ok(());
+    }
+    let zeros = vec![0.0f32; remaining.min(4096)];
+    while remaining > 0 {
+        anyhow::ensure!(
+            !cancelled.load(Ordering::Relaxed),
+            "speech generation cancelled"
+        );
+        let batch = remaining.min(zeros.len());
+        for _ in 0..batch {
+            archive.write_sample(0i16)?;
+        }
+        append_player(&zeros[..batch])?;
+        remaining -= batch;
+    }
+    Ok(())
 }
 
 fn internal_error(error: anyhow::Error) -> (StatusCode, String) {
@@ -4675,6 +4796,156 @@ for line in sys.stdin:
         assert_eq!(
             reopened.inner.read().await.settings.active_voice_profile_id,
             Some(voice_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn playback_chunking_and_never_unload_settings_validate_persist_and_upgrade_legacy_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = ServiceState::open(directory.path().to_owned(), None).unwrap();
+
+        // Reject invalid values without mutating stored settings.
+        let invalid_updates = [
+            ServiceSettingsUpdate {
+                model_unload_delay_seconds: Some(15),
+                ..Default::default()
+            },
+            ServiceSettingsUpdate {
+                rewind_interval_seconds: Some(7),
+                ..Default::default()
+            },
+            ServiceSettingsUpdate {
+                forward_interval_seconds: Some(45),
+                ..Default::default()
+            },
+            ServiceSettingsUpdate {
+                chunk_character_target: Some(0),
+                ..Default::default()
+            },
+            ServiceSettingsUpdate {
+                chunk_character_target: Some(2_001),
+                ..Default::default()
+            },
+            ServiceSettingsUpdate {
+                chunk_delay_seconds: Some(2.5),
+                ..Default::default()
+            },
+            ServiceSettingsUpdate {
+                chunk_delay_seconds: Some(-0.1),
+                ..Default::default()
+            },
+            ServiceSettingsUpdate {
+                paragraph_pause_seconds: Some(1.1),
+                ..Default::default()
+            },
+            ServiceSettingsUpdate {
+                paragraph_pause_seconds: Some(f64::NAN),
+                ..Default::default()
+            },
+        ];
+        for update in invalid_updates {
+            let error = update_settings(State(state.clone()), Json(update))
+                .await
+                .unwrap_err();
+            assert_eq!(error.0, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+
+        let Json(updated) = update_settings(
+            State(state.clone()),
+            Json(ServiceSettingsUpdate {
+                model_unload_delay_seconds: Some(0),
+                rewind_interval_seconds: Some(10),
+                forward_interval_seconds: Some(60),
+                chunk_character_target: Some(420),
+                chunk_delay_seconds: Some(0.3),
+                paragraph_pause_seconds: Some(0.5),
+                show_block_separators: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.model_unload_delay_seconds, 0);
+        assert_eq!(updated.rewind_interval_seconds, 10);
+        assert_eq!(updated.forward_interval_seconds, 60);
+        assert_eq!(updated.chunk_character_target, 420);
+        assert!((updated.chunk_delay_seconds - 0.3).abs() < 1e-9);
+        assert!((updated.paragraph_pause_seconds - 0.5).abs() < 1e-9);
+        assert!(updated.show_block_separators);
+
+        let reopened = ServiceState::open(directory.path().to_owned(), None).unwrap();
+        let restored = &reopened.inner.read().await.settings;
+        assert_eq!(restored.model_unload_delay_seconds, 0);
+        assert_eq!(restored.rewind_interval_seconds, 10);
+        assert_eq!(restored.forward_interval_seconds, 60);
+        assert_eq!(restored.chunk_character_target, 420);
+        assert!((restored.chunk_delay_seconds - 0.3).abs() < 1e-9);
+        assert!((restored.paragraph_pause_seconds - 0.5).abs() < 1e-9);
+        assert!(restored.show_block_separators);
+
+        // Legacy persisted state without the new fields falls back to defaults.
+        let mut legacy = serde_json::to_value(&*reopened.inner.read().await).unwrap();
+        for key in [
+            "rewind_interval_seconds",
+            "forward_interval_seconds",
+            "chunk_character_target",
+            "chunk_delay_seconds",
+            "paragraph_pause_seconds",
+            "show_block_separators",
+        ] {
+            legacy["settings"].as_object_mut().unwrap().remove(key);
+        }
+        fs::write(&state.store_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let upgraded = ServiceState::open(directory.path().to_owned(), None).unwrap();
+        let defaults = &upgraded.inner.read().await.settings;
+        assert_eq!(defaults.rewind_interval_seconds, 15);
+        assert_eq!(defaults.forward_interval_seconds, 30);
+        assert_eq!(defaults.chunk_character_target, 160);
+        assert_eq!(defaults.chunk_delay_seconds, 0.0);
+        assert_eq!(defaults.paragraph_pause_seconds, 0.0);
+        assert!(!defaults.show_block_separators);
+    }
+
+    #[test]
+    fn write_pause_silence_appends_exact_frames_to_archive_and_player() {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(
+            &mut cursor,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut streamed = 0usize;
+        write_pause_silence(&mut writer, 16_000, 0.5, &cancelled, &mut |samples| {
+            assert!(samples.iter().all(|&s| s == 0.0));
+            streamed += samples.len();
+            Ok(())
+        })
+        .unwrap();
+        writer.finalize().unwrap();
+        assert_eq!(streamed, 8_000);
+        let reader = hound::WavReader::new(std::io::Cursor::new(cursor.into_inner())).unwrap();
+        assert_eq!(reader.len(), 8_000);
+
+        cancelled.store(true, Ordering::Relaxed);
+        let mut cursor2 = std::io::Cursor::new(Vec::new());
+        let mut writer2 = hound::WavWriter::new(
+            &mut cursor2,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        assert!(
+            write_pause_silence(&mut writer2, 16_000, 0.5, &cancelled, &mut |_| Ok(())).is_err()
         );
     }
 }

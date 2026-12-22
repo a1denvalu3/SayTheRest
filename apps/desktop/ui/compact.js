@@ -55,7 +55,9 @@ async function refresh(details = true) {
     const present=Boolean(snapshot.playback.job_id);
     document.body.classList.toggle('has-recording',present);$('#idle-actions').hidden=present;
     if (details || !models.length) {
-      [models,settings,voices]=await Promise.all([get('models'),get('settings'),get('voices')]);renderModels();
+      [models,settings,voices]=await Promise.all([get('models'),get('settings'),get('voices')]);
+      player.configure(settings);
+      renderModels();
     }
     if (!present) renderHistory(await get('history'));
   } catch(error) { $('#playback-status').textContent='Service unavailable';toast(String(error)); }

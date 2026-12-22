@@ -11,6 +11,7 @@
       this.post = post; this.notify = notify; this.changed = changed;
       this.words = []; this.nodes = []; this.times = []; this.current = -1;
       this.following = true; this.visible = true; this.scrubbing = false;
+      this.rewindSeconds = 15; this.forwardSeconds = 30; this.showBlockSeparators = false;
       this.viewport = this.$('#reader-viewport');
       this.reader = this.$('#spoken-text');
       this.$('#follow-reader').onclick = () => { this.following = true; this.followWord(); this.followButton(); };
@@ -36,8 +37,8 @@
         if (node && !root.getSelection()?.toString()) this.seekWord(Number(node.dataset.word));
       });
       this.$('#play-toggle').onclick = () => this.command(this.playback?.state === 'playing' ? 'pause' : 'resume');
-      this.$('[data-control=seek-back]').onclick = () => this.seek(this.position() - 15);
-      this.$('[data-control=seek-forward]').onclick = () => this.seek(this.position() + 30);
+      this.$('[data-control=seek-back]').onclick = () => this.seek(this.position() - this.rewindSeconds);
+      this.$('[data-control=seek-forward]').onclick = () => this.seek(this.position() + this.forwardSeconds);
       this.$('[data-control=stop]').onclick = () => this.command('stop');
       const range = this.$('#timeline');
       range.oninput = () => { this.scrubbing = true; this.updateClock(Number(range.value)); };
@@ -60,6 +61,48 @@
       }
       this.timer = setInterval(() => { if (this.visible && this.playback && !this.scrubbing) this.updateClock(this.position()); }, 100);
       new ResizeObserver(() => this.drawWaveform(this.position())).observe(this.$('#waveform'));
+    }
+    configure(settings = {}) {
+      const rewind = Number(settings.rewind_interval_seconds);
+      if ([5, 10, 15, 30].includes(rewind)) this.rewindSeconds = rewind;
+      const forward = Number(settings.forward_interval_seconds);
+      if ([10, 15, 30, 60].includes(forward)) this.forwardSeconds = forward;
+      const showSeparators = Boolean(settings.show_block_separators);
+      const separatorChanged = showSeparators !== this.showBlockSeparators;
+      this.showBlockSeparators = showSeparators;
+      this.syncSkipButtons();
+      if (separatorChanged && this.playback) this.applyBlockSeparators(this.playback.spoken_chunks || []);
+    }
+    syncSkipButtons() {
+      const back = this.$('[data-control=seek-back]');
+      if (back) {
+        const label = `Back ${this.rewindSeconds} seconds`;
+        back.setAttribute('aria-label', label);
+        back.title = label;
+        const text = back.querySelector('text');
+        if (text) text.textContent = String(this.rewindSeconds);
+      }
+      const forward = this.$('[data-control=seek-forward]');
+      if (forward) {
+        const label = `Forward ${this.forwardSeconds} seconds`;
+        forward.setAttribute('aria-label', label);
+        forward.title = label;
+        const text = forward.querySelector('text');
+        if (text) text.textContent = String(this.forwardSeconds);
+      }
+    }
+    applyBlockSeparators(chunks) {
+      const starts = this.showBlockSeparators ? timing.blockStartWordIndices(this.words, chunks) : new Map();
+      this.nodes.forEach((node, index) => {
+        const block = starts.get(index);
+        if (block) {
+          node.classList.add('block-start');
+          node.dataset.blockIndex = String(block);
+        } else {
+          node.classList.remove('block-start');
+          delete node.dataset.blockIndex;
+        }
+      });
     }
     async command(action, body = {}) {
       try { await this.post(`playback/${action}`, body); this.changed(); }
@@ -140,6 +183,7 @@
           node.setAttribute('aria-disabled', String(!enabled));
           node.title = enabled ? `Seek to ${clock(this.times[index])}` : 'Speech has not been generated yet';
         });
+        this.applyBlockSeparators(chunks);
       }
       this.nodes.forEach((node,index)=>{const disabled=String(!Number.isFinite(this.times[index])||this.times[index]>p.duration_seconds);if(node.getAttribute('aria-disabled')!==disabled)node.setAttribute('aria-disabled',disabled)});
       this.estimated = timing.estimatedDuration(p.spoken_text || '', chunks, p.duration_seconds, p.generation_complete !== false);
