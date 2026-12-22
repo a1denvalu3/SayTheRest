@@ -7,7 +7,7 @@ use sayit_core::{
 use sayit_protocol::{QueuePolicy, SpeechSource, SpeechSubmission};
 use std::{
     io::{self, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::OnceLock,
 };
 
@@ -79,6 +79,11 @@ enum Command {
     Rate { rate: f64 },
     /// Change playback volume (0.0 to 1.0).
     Volume { volume: f64 },
+    /// Locate the bundled sayIt coding-agent skill.
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
     /// Generate a WAV directly, bypassing the service (diagnostics).
     Synth {
         text: String,
@@ -219,6 +224,12 @@ enum HistoryAction {
     Remove { id: uuid::Uuid },
 }
 
+#[derive(Subcommand)]
+enum SkillAction {
+    /// Print the installed path of the bundled sayIt agent skill.
+    Path,
+}
+
 impl From<CliQueuePolicy> for QueuePolicy {
     fn from(value: CliQueuePolicy) -> Self {
         match value {
@@ -231,6 +242,17 @@ impl From<CliQueuePolicy> for QueuePolicy {
 
 fn main() -> Result<()> {
     let cli = Cli::parse_from(normalized_args());
+    if let Command::Skill {
+        action: SkillAction::Path,
+    } = cli.command
+    {
+        let exe = std::env::current_exe().context("cannot determine sayit executable path")?;
+        let cwd = std::env::current_dir().ok();
+        let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
+        let path = resolve_bundled_skill_path(&exe, appdir.as_deref(), cwd.as_deref())?;
+        println!("{}", path.display());
+        return Ok(());
+    }
     let _ = API_TOKEN.set(cli.token.map(Ok).unwrap_or_else(load_api_token)?);
     let base = cli.service_url.trim_end_matches('/');
     match cli.command {
@@ -450,6 +472,7 @@ fn main() -> Result<()> {
             "playback/volume",
             Some(serde_json::json!({ "volume": volume })),
         )?,
+        Command::Skill { .. } => unreachable!("handled before service token loading"),
         Command::Synth {
             text,
             output,
@@ -501,6 +524,7 @@ fn normalize_args(mut args: Vec<String>) -> Vec<String> {
         "skip",
         "rate",
         "volume",
+        "skill",
         "synth",
         "benchmark",
         "help",
@@ -619,6 +643,52 @@ fn load_engine(path: Option<PathBuf>) -> Result<ManagedEngine> {
     )
 }
 
+fn resolve_bundled_skill_path(
+    exe_path: &Path,
+    appdir: Option<&Path>,
+    current_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    const RELATIVE_SKILL: &str = "skills/sayit/SKILL.md";
+    let mut candidates = Vec::new();
+    let canonical_exe = std::fs::canonicalize(exe_path).ok();
+    for exe in [canonical_exe.as_deref(), Some(exe_path)]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(dir) = exe.parent() {
+            // Portable tarball, Windows ZIP/installer, and .deb (/opt/sayit/skills/sayit/SKILL.md)
+            candidates.push(dir.join(RELATIVE_SKILL));
+            // AppImage ($APPDIR/usr/share/sayit/skills/sayit/SKILL.md) and FHS installs
+            candidates.push(dir.join("../share/sayit").join(RELATIVE_SKILL));
+        }
+    }
+    if let Some(appdir) = appdir {
+        candidates.push(appdir.join("usr/share/sayit").join(RELATIVE_SKILL));
+    }
+    // Development builds under target/debug or target/<triple>/release.
+    if let Some(dir) = canonical_exe
+        .as_deref()
+        .unwrap_or(exe_path)
+        .parent()
+    {
+        for ancestor in dir.ancestors().skip(1).take(4) {
+            candidates.push(ancestor.join(RELATIVE_SKILL));
+        }
+    }
+    if let Some(cwd) = current_dir {
+        candidates.push(cwd.join(RELATIVE_SKILL));
+    }
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Ok(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+        }
+    }
+    bail!(
+        "the bundled sayIt agent skill ({RELATIVE_SKILL}) could not be found next to {}",
+        exe_path.display()
+    )
+}
+
 fn authorized(
     request: reqwest::blocking::RequestBuilder,
 ) -> Result<reqwest::blocking::RequestBuilder> {
@@ -727,6 +797,7 @@ mod tests {
             &["sayit", "skip", "-15"],
             &["sayit", "rate", "1.25"],
             &["sayit", "volume", "0.8"],
+            &["sayit", "skill", "path"],
         ];
         for arguments in cases {
             Cli::try_parse_from(*arguments)
@@ -739,5 +810,72 @@ mod tests {
         let arguments = vec!["sayit".into(), "Read this".into()];
         let cli = Cli::try_parse_from(normalize_args(arguments)).unwrap();
         assert!(matches!(cli.command, Command::Speak { .. }));
+        let skill = normalize_args(vec!["sayit".into(), "skill".into(), "path".into()]);
+        assert_eq!(skill, vec!["sayit", "skill", "path"]);
+    }
+
+    #[test]
+    fn resolves_bundled_skill_across_packaged_and_dev_layouts() {
+        let root = std::env::temp_dir().join(format!("sayit-skill-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Portable / Windows / .deb sibling layout: <dir>/sayit + <dir>/skills/sayit/SKILL.md
+        let portable = root.join("portable");
+        let portable_skill = portable.join("skills/sayit/SKILL.md");
+        std::fs::create_dir_all(portable_skill.parent().unwrap()).unwrap();
+        std::fs::write(&portable_skill, "---\nname: sayit\n---\n").unwrap();
+        let portable_exe = portable.join("sayit");
+        std::fs::write(&portable_exe, b"").unwrap();
+        assert_eq!(
+            resolve_bundled_skill_path(&portable_exe, None, None).unwrap(),
+            std::fs::canonicalize(&portable_skill).unwrap()
+        );
+
+        // 2. Symlinked .deb layout: /usr/bin/sayit -> /opt/sayit/sayit
+        #[cfg(unix)]
+        {
+            let usr_bin = root.join("usr-bin");
+            std::fs::create_dir_all(&usr_bin).unwrap();
+            let symlink_exe = usr_bin.join("sayit");
+            std::os::unix::fs::symlink(&portable_exe, &symlink_exe).unwrap();
+            assert_eq!(
+                resolve_bundled_skill_path(&symlink_exe, None, None).unwrap(),
+                std::fs::canonicalize(&portable_skill).unwrap()
+            );
+        }
+
+        // 3. AppImage / FHS layout: <appdir>/usr/bin/sayit -> <appdir>/usr/share/sayit/skills/sayit/SKILL.md
+        let appimage = root.join("appdir");
+        let appimage_skill = appimage.join("usr/share/sayit/skills/sayit/SKILL.md");
+        let appimage_exe = appimage.join("usr/bin/sayit");
+        std::fs::create_dir_all(appimage_skill.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(appimage_exe.parent().unwrap()).unwrap();
+        std::fs::write(&appimage_skill, "---\nname: sayit\n---\n").unwrap();
+        std::fs::write(&appimage_exe, b"").unwrap();
+        assert_eq!(
+            resolve_bundled_skill_path(&appimage_exe, Some(&appimage), None).unwrap(),
+            std::fs::canonicalize(&appimage_skill).unwrap()
+        );
+
+        // 4. Development build layout: <repo>/target/debug/sayit -> <repo>/skills/sayit/SKILL.md
+        let repo = root.join("repo");
+        let dev_skill = repo.join("skills/sayit/SKILL.md");
+        let dev_exe = repo.join("target/debug/sayit");
+        std::fs::create_dir_all(dev_skill.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dev_exe.parent().unwrap()).unwrap();
+        std::fs::write(&dev_skill, "---\nname: sayit\n---\n").unwrap();
+        std::fs::write(&dev_exe, b"").unwrap();
+        assert_eq!(
+            resolve_bundled_skill_path(&dev_exe, None, None).unwrap(),
+            std::fs::canonicalize(&dev_skill).unwrap()
+        );
+
+        // 5. Missing skill reports an actionable error
+        let empty = root.join("empty/sayit");
+        std::fs::create_dir_all(empty.parent().unwrap()).unwrap();
+        std::fs::write(&empty, b"").unwrap();
+        assert!(resolve_bundled_skill_path(&empty, None, Some(empty.parent().unwrap())).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

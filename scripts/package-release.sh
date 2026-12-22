@@ -45,6 +45,8 @@ cp "$ROOT_DIR/target/$TARGET/release/$SERVICE_BINARY" "$STAGE/"
 cp "$ROOT_DIR/target/$TARGET/release/$DESKTOP_BINARY" "$STAGE/"
 cp "$ROOT_DIR/target/$TARGET/release/$INFERENCE_BINARY" "$STAGE/"
 cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/README.md" "$STAGE/"
+mkdir -p "$STAGE/skills/sayit"
+cp "$ROOT_DIR/skills/sayit/SKILL.md" "$STAGE/skills/sayit/SKILL.md"
 cp "$ROOT_DIR/apps/desktop/src-tauri/icons/icon.ico" "$STAGE/icons/"
 
 curl --fail --location --retry 3 \
@@ -135,6 +137,7 @@ else
     "$DEB_ROOT/usr/share/applications" \
     "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps"
   cp -a "$STAGE/runtime" "$DEB_ROOT/opt/sayit/"
+  cp -a "$STAGE/skills" "$DEB_ROOT/opt/sayit/"
   cp "$STAGE/sayit" "$STAGE/sayit-service" "$STAGE/sayit-desktop" "$STAGE/sayit-inference-worker" \
     "$STAGE/LICENSE" "$STAGE/README.md" "$DEB_ROOT/opt/sayit/"
   cp "$STAGE/Apache-2.0.txt" "$STAGE/QWEN-ONNX-NOTICE.txt" "$DEB_ROOT/opt/sayit/"
@@ -154,6 +157,7 @@ else
     "$DEB_ROOT/opt/sayit/sayit-inference-worker" \
     "$DEB_ROOT/usr/bin/sayit-desktop"
   chmod 644 "$DEB_ROOT/opt/sayit/LICENSE" "$DEB_ROOT/opt/sayit/README.md" \
+    "$DEB_ROOT/opt/sayit/skills/sayit/SKILL.md" \
     "$DEB_ROOT/usr/lib/systemd/user/sayit.service" \
     "$DEB_ROOT/usr/lib/systemd/user/sayit-desktop.service" \
     "$DEB_ROOT/usr/share/applications/sayit.desktop" \
@@ -191,6 +195,7 @@ EOF
     "$APPDIR/usr/share/metainfo/sh.sayit.desktop.metainfo.xml"
   cp "$ROOT_DIR/packaging/linux-appimage/sayit-appimage.service" "$APPDIR/usr/share/sayit/"
   cp "$ROOT_DIR/packaging/linux-appimage/sayit-appimage-desktop.service" "$APPDIR/usr/share/sayit/"
+  cp -a "$STAGE/skills" "$APPDIR/usr/share/sayit/"
   chmod 755 "$APPDIR/AppRun" "$APPDIR/usr/bin/"sayit*
   LINUXDEPLOY="$ROOT_DIR/dist/linuxdeploy-x86_64.AppImage"
   LINUXDEPLOY_SHA256=c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d

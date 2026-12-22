@@ -1503,6 +1503,12 @@ mod tests {
         assert!(packaging.contains("WebKitWebProcess"));
         assert!(packaging.contains("libwebkit2gtkinjectedbundle.so"));
         assert!(packaging.contains("libwebkit2gtk-4.1.so*"));
+        assert!(packaging.contains("skills/sayit/SKILL.md"));
+        assert!(packaging.contains("$DEB_ROOT/opt/sayit/"));
+        assert!(packaging.contains("$APPDIR/usr/share/sayit/"));
+        let skill = include_str!("../../../../skills/sayit/SKILL.md");
+        assert!(skill.contains("name: sayit"));
+        assert!(skill.contains("sayit skill path"));
     }
 
     #[test]
