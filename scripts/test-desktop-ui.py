@@ -6,6 +6,7 @@ configuration and API tokens are isolated from the user's running application.
 """
 import argparse
 from contextlib import contextmanager
+import errno
 import json
 import os
 import shutil
@@ -25,10 +26,9 @@ def remove_test_directory(root,windows=None,timeout=15):
         try:shutil.rmtree(root);return
         except OSError as error:
             if isinstance(error,FileNotFoundError) and not root.exists():return
-            # WebView2 may remove/recreate cache entries or retain a handle
-            # briefly after the app exits. ERROR_DIR_NOT_EMPTY is an OSError,
-            # not a PermissionError, and was reproduced on the Windows runner.
-            transient=windows and getattr(error,'winerror',None) in {2,3,5,32,33,145}
+            # WebView2 / WebKitNetworkProcess may remove/recreate cache entries
+            # or retain a handle briefly after the app exits.
+            transient=(windows and getattr(error,'winerror',None) in {2,3,5,32,33,145}) or (not windows and error.errno in {errno.ENOENT,errno.ENOTEMPTY,errno.EBUSY})
             if not transient or time.monotonic()>=deadline:raise
             time.sleep(.2)
 

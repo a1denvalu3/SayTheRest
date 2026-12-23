@@ -51,5 +51,25 @@ class NativeCleanupTests(unittest.TestCase):
             root=Path(parent)/'already-gone'
             runner.remove_test_directory(root,windows=True)
 
+    def test_linux_recreated_cache_entry_is_retried_while_io_error_fails_immediately(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root=Path(parent)/'profile';root.mkdir();(root/'state').write_text('private test state')
+            original=shutil.rmtree;attempts=[]
+            def remove(path):
+                attempts.append(path)
+                if len(attempts)==1:
+                    (root/'state').unlink()
+                    cache=root/'cache';cache.mkdir();(cache/'late-write').write_bytes(b'test cache')
+                    raise OSError(errno.ENOTEMPTY,'Directory not empty')
+                original(path)
+            with patch.object(runner.shutil,'rmtree',side_effect=remove):runner.remove_test_directory(root,windows=False)
+            self.assertEqual(len(attempts),2)
+            self.assertFalse(root.exists())
+        with tempfile.TemporaryDirectory() as parent:
+            root=Path(parent)/'profile';root.mkdir()
+            with patch.object(runner.shutil,'rmtree',side_effect=OSError(errno.EIO,'io error')) as remove:
+                with self.assertRaises(OSError):runner.remove_test_directory(root,windows=False)
+                self.assertEqual(remove.call_count,1)
+
 
 if __name__=='__main__':unittest.main()
