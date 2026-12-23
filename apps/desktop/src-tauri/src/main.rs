@@ -1465,6 +1465,8 @@ mod tests {
         assert!(appimage_unit.contains("--desktop"));
         assert!(app_run.contains("restart sayit-desktop.service"));
         assert!(app_run.contains("import-environment DISPLAY WAYLAND_DISPLAY"));
+        assert!(app_run.contains("cd \"$APP_ROOT/usr\""));
+        assert!(app_run.contains("WEBKIT_INJECTED_BUNDLE_PATH"));
     }
 
     #[test]
@@ -1497,6 +1499,10 @@ mod tests {
         assert!(packaging.contains("LINUXDEPLOY_SHA256="));
         assert!(packaging.contains("APPIMAGETOOL_SHA256="));
         assert!(packaging.contains("verify_sha256"));
+        assert!(packaging.contains("WebKitNetworkProcess"));
+        assert!(packaging.contains("WebKitWebProcess"));
+        assert!(packaging.contains("libwebkit2gtkinjectedbundle.so"));
+        assert!(packaging.contains("libwebkit2gtk-4.1.so*"));
         assert!(packaging.contains("skills/sayit/SKILL.md"));
         assert!(packaging.contains("$DEB_ROOT/opt/sayit/"));
         assert!(packaging.contains("$APPDIR/usr/share/sayit/"));

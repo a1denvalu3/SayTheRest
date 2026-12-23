@@ -100,6 +100,43 @@ jobs:
           dpkg-deb --contents "dist/sayit_${VERSION}_amd64.deb" > "$RUNNER_TEMP/deb-files.txt"
           grep -q '/opt/sayit/sayit-service$' "$RUNNER_TEMP/deb-files.txt"
           grep -q '/usr/lib/systemd/user/sayit-desktop.service$' "$RUNNER_TEMP/deb-files.txt"
+          APPIMAGE_AUDIT="$RUNNER_TEMP/appimage-audit"
+          rm -rf "$APPIMAGE_AUDIT"
+          mkdir -p "$APPIMAGE_AUDIT"
+          (cd "$APPIMAGE_AUDIT" && "$GITHUB_WORKSPACE/dist/sayIt-${VERSION}-x86_64.AppImage" --appimage-extract >/dev/null)
+          python3 - "$APPIMAGE_AUDIT/squashfs-root" <<'PY'
+          import pathlib, re, subprocess, sys
+
+          squash = pathlib.Path(sys.argv[1])
+          for name, must_be_exec in (
+              ('WebKitNetworkProcess', True),
+              ('WebKitWebProcess', True),
+              ('libwebkit2gtkinjectedbundle.so', False),
+          ):
+              matches = [p for p in squash.joinpath('usr').rglob(name) if p.is_file()]
+              assert matches, f'Missing bundled WebKit helper: {name}'
+              helper = matches[0]
+              if must_be_exec:
+                  assert helper.stat().st_mode & 0o111, f'WebKit helper not executable: {helper}'
+              dyn = subprocess.check_output(['readelf', '-d', str(helper)], text=True)
+              assert re.search(r'(?:RPATH|RUNPATH).*\$ORIGIN/', dyn), (
+                  f'Bundled WebKit helper missing $ORIGIN RUNPATH/RPATH: {helper}\n{dyn}'
+              )
+
+          webkit_libs = [
+              p for p in squash.joinpath('usr/lib').glob('libwebkit2gtk-4.1.so*')
+              if p.is_file() and not p.is_symlink()
+          ]
+          assert webkit_libs, 'Missing bundled libwebkit2gtk-4.1.so*'
+          for lib in webkit_libs:
+              data = lib.read_bytes()
+              assert b'/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1' not in data, (
+                  f'Unpatched host WebKit helper path found in {lib}'
+              )
+              assert b'././/lib/x86_64-linux-gnu/webkit2gtk-4.1' in data, (
+                  f'Patched relative WebKit helper path missing from {lib}'
+              )
+          PY
       - name: Audit Windows packages
         if: runner.os == 'Windows'
         shell: pwsh
