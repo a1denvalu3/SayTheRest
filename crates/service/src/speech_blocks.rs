@@ -74,6 +74,19 @@ pub(crate) fn paragraph_blocks(text: &str, target: usize) -> Vec<SpeechBlock<'_>
     blocks
 }
 
+pub(crate) fn pause_between_blocks(
+    current: &SpeechBlock<'_>,
+    next: &SpeechBlock<'_>,
+    chunk_delay_seconds: f64,
+    paragraph_pause_seconds: f64,
+) -> f64 {
+    let mut pause = chunk_delay_seconds.max(0.0);
+    if next.paragraph != current.paragraph {
+        pause += paragraph_pause_seconds.max(0.0);
+    }
+    pause
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +154,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pauses_distinguish_same_paragraph_blocks_from_paragraph_breaks() {
+        let blocks = paragraph_blocks(
+            "First sentence of paragraph one. Second sentence of paragraph one.\n\nParagraph two.",
+            40,
+        );
+        assert!(blocks.len() >= 3);
+        assert_eq!(blocks[0].paragraph, blocks[1].paragraph);
+        assert_ne!(blocks[1].paragraph, blocks[2].paragraph);
+        assert!(
+            (pause_between_blocks(&blocks[0], &blocks[1], 0.2, 0.5) - 0.2).abs() < 1e-9
+        );
+        assert!(
+            (pause_between_blocks(&blocks[1], &blocks[2], 0.2, 0.5) - 0.7).abs() < 1e-9
+        );
+        assert!(
+            (pause_between_blocks(&blocks[0], &blocks[1], 0.0, 0.5)).abs() < 1e-9
+        );
+        assert!(
+            (pause_between_blocks(&blocks[1], &blocks[2], 0.0, 0.5) - 0.5).abs() < 1e-9
+        );
     }
 }

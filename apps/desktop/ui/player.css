@@ -39,6 +39,7 @@
 .reader-word[aria-disabled=true] { opacity:.55; cursor:default; }
 .reader-word[aria-disabled=false]:hover { text-decoration:underline; text-underline-offset:3px; }
 .reader-word:focus-visible { outline:2px solid var(--playback-accent); outline-offset:2px; }
+.reader-word.block-start::before { content:"│ B" attr(data-block-index) " "; color:var(--playback-accent); font:600 10px/1 system-ui,sans-serif; opacity:.75; margin-left:4px; vertical-align:baseline; user-select:none; }
 .follow-reader { position:absolute; right:8px; bottom:8px; padding:6px 10px; border:1px solid rgba(125,125,125,.2); border-radius:20px; background:var(--surface,#fff); box-shadow:0 2px 9px #0002; color:var(--playback-accent) !important; font:12px/1.4 system-ui,sans-serif !important; }
 .visually-hidden { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
 @media(prefers-reduced-motion:reduce) { .preparing-dot { animation:none; } .reader-word { transition:none; } }

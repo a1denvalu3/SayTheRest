@@ -163,11 +163,17 @@
           "playback_rate": { "type": "number", "minimum": 0.5, "maximum": 3.0 },
           "speaking_pace": { "type": "number", "enum": [0.75, 0.9, 1.0, 1.1, 1.25, 1.5], "description": "Native pace for models supporting it. Pocket, Phonon, and Qwen use natural pace (1.0) regardless of this saved preference; non-1.0 per-job requests are rejected. playback_rate remains independent." },
           "volume": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-          "model_unload_delay_seconds": { "type": "integer", "minimum": 30, "maximum": 86400 },
+          "model_unload_delay_seconds": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "Zero disables inactivity unloading (Never); otherwise 30 to 86400 seconds." },
           "history_quota_bytes": { "type": "integer", "minimum": 16777216, "maximum": 107374182400 },
           "history_retention_days": { "type": "integer", "minimum": 0, "maximum": 3650, "description": "Maximum age of unpinned history. Zero retains it indefinitely." },
           "long_text_confirmation_characters": { "type": "integer", "minimum": 500, "maximum": 1000000 },
-          "text_cleaning": { "$ref": "#/components/schemas/TextCleaningSettings" }
+          "text_cleaning": { "$ref": "#/components/schemas/TextCleaningSettings" },
+          "rewind_interval_seconds": { "type": "integer", "enum": [5, 10, 15, 30] },
+          "forward_interval_seconds": { "type": "integer", "enum": [10, 15, 30, 60] },
+          "chunk_character_target": { "type": "integer", "minimum": 1, "maximum": 2000 },
+          "chunk_delay_seconds": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+          "paragraph_pause_seconds": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "show_block_separators": { "type": "boolean" }
         }
       },
       "TextCleaningSettings": {

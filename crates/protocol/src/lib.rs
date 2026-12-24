@@ -200,6 +200,30 @@ pub struct ServiceSettings {
     pub long_text_confirmation_characters: usize,
     #[serde(default)]
     pub text_cleaning: TextCleaningSettings,
+    #[serde(default = "default_rewind_interval_seconds")]
+    pub rewind_interval_seconds: u32,
+    #[serde(default = "default_forward_interval_seconds")]
+    pub forward_interval_seconds: u32,
+    #[serde(default = "default_chunk_character_target")]
+    pub chunk_character_target: usize,
+    #[serde(default)]
+    pub chunk_delay_seconds: f64,
+    #[serde(default)]
+    pub paragraph_pause_seconds: f64,
+    #[serde(default)]
+    pub show_block_separators: bool,
+}
+
+fn default_rewind_interval_seconds() -> u32 {
+    15
+}
+
+fn default_forward_interval_seconds() -> u32 {
+    30
+}
+
+fn default_chunk_character_target() -> usize {
+    160
 }
 
 impl Default for ServiceSettings {
@@ -218,6 +242,12 @@ impl Default for ServiceSettings {
             history_retention_days: 0,
             long_text_confirmation_characters: 20_000,
             text_cleaning: TextCleaningSettings::default(),
+            rewind_interval_seconds: default_rewind_interval_seconds(),
+            forward_interval_seconds: default_forward_interval_seconds(),
+            chunk_character_target: default_chunk_character_target(),
+            chunk_delay_seconds: 0.0,
+            paragraph_pause_seconds: 0.0,
+            show_block_separators: false,
         }
     }
 }
@@ -233,6 +263,12 @@ pub struct ServiceSettingsUpdate {
     pub history_retention_days: Option<u32>,
     pub long_text_confirmation_characters: Option<usize>,
     pub text_cleaning: Option<TextCleaningSettings>,
+    pub rewind_interval_seconds: Option<u32>,
+    pub forward_interval_seconds: Option<u32>,
+    pub chunk_character_target: Option<usize>,
+    pub chunk_delay_seconds: Option<f64>,
+    pub paragraph_pause_seconds: Option<f64>,
+    pub show_block_separators: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
