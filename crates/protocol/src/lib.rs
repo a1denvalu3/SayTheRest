@@ -27,7 +27,7 @@ pub enum QueuePolicy {
     Interrupt,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct SpeechSubmission {
     pub text: String,
     #[serde(default)]
@@ -48,6 +48,10 @@ pub struct SpeechSubmission {
     pub confirmed_long_text: bool,
     #[serde(default)]
     pub speaking_pace: Option<f64>,
+    #[serde(default)]
+    pub playback_rate: Option<f64>,
+    #[serde(default)]
+    pub playback_enabled: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -89,6 +93,10 @@ pub enum JobState {
     Cancelled,
 }
 
+fn default_playback_enabled() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SpeechJob {
     pub id: Uuid,
@@ -113,6 +121,10 @@ pub struct SpeechJob {
     pub list_item_start_offsets: Vec<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paragraph_break_start_offsets: Vec<usize>,
+    #[serde(default)]
+    pub playback_rate: Option<f64>,
+    #[serde(default = "default_playback_enabled")]
+    pub playback_enabled: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path as RoutePath, State},
+    extract::{Path as RoutePath, Query, State},
     http::{Request, StatusCode, header},
     middleware::{self, Next},
     response::Response,
@@ -415,6 +415,7 @@ impl ServiceState {
             chunk_character_target,
             chunk_delay_seconds,
             paragraph_pause_seconds,
+            playback_enabled,
         ) = {
             let inner = self.inner.read().await;
             let voice = job
@@ -444,11 +445,12 @@ impl ServiceState {
                         sampling: voice_discovery::sampling(tuning),
                     }),
                 inner.settings.compute_device != "cpu",
-                inner.settings.playback_rate,
+                job.playback_rate.unwrap_or(inner.settings.playback_rate),
                 inner.settings.volume,
                 inner.settings.chunk_character_target,
                 inner.settings.chunk_delay_seconds,
                 inner.settings.paragraph_pause_seconds,
+                job.playback_enabled,
             )
         };
         let generation = generation.or_else(|| voice_modes::generation_defaults(job.voice_mode));
@@ -460,7 +462,9 @@ impl ServiceState {
         if cancelled.load(Ordering::Relaxed) {
             return;
         }
-        if let Err(error) = self.player.begin_stream(job.id, rate, volume) {
+        if playback_enabled
+            && let Err(error) = self.player.begin_stream(job.id, rate, volume)
+        {
             self.finish_job(job.id, Err(error)).await;
             return;
         }
@@ -540,7 +544,9 @@ impl ServiceState {
                     );
                     reading_voice.prepare(&slot.engine, block.paragraph, &cancelled)?;
                     let generated_reference = reading_voice.reference();
-                    player.text_block(job.id, block.start, block.end, false)?;
+                    if playback_enabled {
+                        player.text_block(job.id, block.start, block.end, false)?;
+                    }
                     let part =
                         tempfile::NamedTempFile::new_in(output.parent().unwrap())?.into_temp_path();
                     slot.engine.synthesize_streaming(
@@ -583,10 +589,15 @@ impl ServiceState {
                                     (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16,
                                 )?;
                             }
-                            player.append(job.id, sample_rate, samples)
+                            if playback_enabled {
+                                player.append(job.id, sample_rate, samples)?;
+                            }
+                            Ok(())
                         },
                     )?;
-                    player.text_block(job.id, block.start, block.end, true)?;
+                    if playback_enabled {
+                        player.text_block(job.id, block.start, block.end, true)?;
+                    }
                     if let (Some(next), Some(sample_rate), Some(writer)) =
                         (blocks.get(index + 1), archive_rate, archive.as_mut())
                     {
@@ -601,7 +612,12 @@ impl ServiceState {
                             sample_rate,
                             pause,
                             &cancelled,
-                            &mut |silence| player.append(job.id, sample_rate, silence),
+                            &mut |silence| {
+                                if playback_enabled {
+                                    player.append(job.id, sample_rate, silence)?;
+                                }
+                                Ok(())
+                            },
                         )?;
                     }
                 }
@@ -629,6 +645,10 @@ impl ServiceState {
         .unwrap_or_else(|error| Err(anyhow::anyhow!("synthesis worker crashed: {error}")));
         match synthesis {
             Ok((path, duration)) => {
+                if !playback_enabled {
+                    self.finish_job(job.id, Ok((path, duration))).await;
+                    return;
+                }
                 if let Err(error) = self.player.finish_stream(job.id) {
                     let _ = self.player.abort_stream(job.id);
                     let _ = fs::remove_file(path);
@@ -648,7 +668,9 @@ impl ServiceState {
                 self.wait_for_playback(job.id, path, duration).await;
             }
             Err(error) => {
-                let _ = self.player.abort_stream(job.id);
+                if playback_enabled {
+                    let _ = self.player.abort_stream(job.id);
+                }
                 self.finish_job(job.id, Err(error)).await;
             }
         }
@@ -1022,6 +1044,7 @@ pub fn router(state: ServiceState) -> Router {
         .route("/v1/events", get(events))
         .route("/v1/state", get(snapshot))
         .route("/v1/jobs", get(jobs).post(submit_job))
+        .route("/v1/jobs/{id}", get(get_job).delete(cancel_job))
         .route("/v1/playback/pause", post(pause))
         .route("/v1/playback/resume", post(resume))
         .route("/v1/playback/stop", post(stop))
@@ -1077,6 +1100,7 @@ pub fn router(state: ServiceState) -> Router {
         .route("/v1/voices/{id}/tune", post(tune_voice))
         .route("/v1/voices/{id}", axum::routing::delete(delete_voice))
         .route("/v1/history", get(history))
+        .route("/v1/history/{id}/audio", get(export_history_audio))
         .route("/v1/history/{id}/pin", post(pin_history))
         .route("/v1/history/{id}/replay", post(replay_history))
         .route("/v1/history/{id}/regenerate", post(regenerate_history))
@@ -1343,6 +1367,152 @@ async fn jobs(State(state): State<ServiceState>) -> Json<Vec<SpeechJob>> {
     Json(state.inner.read().await.jobs.iter().cloned().collect())
 }
 
+async fn get_job(
+    State(state): State<ServiceState>,
+    RoutePath(id): RoutePath<Uuid>,
+) -> Result<Json<SpeechJob>, (StatusCode, String)> {
+    let inner = state.inner.read().await;
+    if let Some(job) = inner.jobs.iter().find(|job| job.id == id) {
+        return Ok(Json(job.clone()));
+    }
+    if let Some(item) = inner.history.iter().find(|item| item.job.id == id) {
+        return Ok(Json(item.job.clone()));
+    }
+    Err((StatusCode::NOT_FOUND, "speech job not found".into()))
+}
+
+async fn cancel_job(
+    State(state): State<ServiceState>,
+    RoutePath(id): RoutePath<Uuid>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let mut stop_player = false;
+    {
+        let mut inner = state.inner.write().await;
+        let Some(job) = inner.jobs.iter_mut().find(|job| job.id == id) else {
+            return Err((StatusCode::NOT_FOUND, "speech job not found".into()));
+        };
+        match job.state {
+            JobState::Queued => {
+                job.state = JobState::Cancelled;
+            }
+            JobState::Synthesizing => {
+                job.state = JobState::Cancelled;
+                state.synthesis_cancelled.store(true, Ordering::Relaxed);
+                stop_player = state.player.snapshot().job_id == Some(id);
+            }
+            JobState::Playing | JobState::Paused => {
+                job.state = JobState::Cancelled;
+                stop_player = state.player.snapshot().job_id == Some(id);
+            }
+            JobState::Completed | JobState::Failed | JobState::Cancelled => {
+                return Ok(StatusCode::NO_CONTENT);
+            }
+        }
+    }
+    if stop_player {
+        state.player.stop().map_err(internal_error)?;
+    }
+    state.persist().await.map_err(internal_error)?;
+    state.emit("jobs");
+    if stop_player {
+        state.emit("playback");
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct AudioExportQuery {
+    #[serde(default)]
+    rate: Option<f64>,
+}
+
+async fn export_history_audio(
+    State(state): State<ServiceState>,
+    RoutePath(id): RoutePath<Uuid>,
+    Query(query): Query<AudioExportQuery>,
+) -> Result<Response, (StatusCode, String)> {
+    let rate = query.rate.unwrap_or(1.0);
+    if !rate.is_finite() || !(0.5..=3.0).contains(&rate) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "export rate must be between 0.5 and 3.0".into(),
+        ));
+    }
+    let path = {
+        let inner = state.inner.read().await;
+        let item = inner
+            .history
+            .iter()
+            .find(|item| item.job.id == id)
+            .ok_or((StatusCode::NOT_FOUND, "history item not found".into()))?;
+        item.audio_path
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|path| path.starts_with(&state.audio_dir) && path.is_file())
+            .ok_or((
+                StatusCode::NOT_FOUND,
+                "archived audio is unavailable".into(),
+            ))?
+    };
+    let wav_bytes = tokio::task::spawn_blocking(move || render_exported_wav(&path, rate))
+        .await
+        .map_err(|error| internal_error(anyhow::anyhow!("audio export worker failed: {error}")))?
+        .map_err(internal_error)?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "audio/wav")
+        .body(Body::from(wav_bytes))
+        .map_err(|error| internal_error(error.into()))
+}
+
+fn render_exported_wav(source: &Path, rate: f64) -> Result<Vec<u8>> {
+    if (rate - 1.0).abs() < 1e-6 {
+        return fs::read(source).with_context(|| format!("failed to read {}", source.display()));
+    }
+    let mut reader = hound::WavReader::open(source)
+        .with_context(|| format!("cannot read archived WAV at {}", source.display()))?;
+    let spec = reader.spec();
+    anyhow::ensure!(spec.channels > 0, "archived WAV has no audio channels");
+    let interleaved: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<Vec<_>, _>>()?,
+        hound::SampleFormat::Int => {
+            let scale = ((1i64 << spec.bits_per_sample.saturating_sub(1)) - 1).max(1) as f32;
+            reader
+                .samples::<i32>()
+                .map(|sample| sample.map(|value| (value as f32 / scale).clamp(-1.0, 1.0)))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+    };
+    let channels = usize::from(spec.channels);
+    let mono: Vec<f32> = if channels == 1 {
+        interleaved
+    } else {
+        interleaved
+            .chunks_exact(channels)
+            .map(|frame| frame.iter().copied().sum::<f32>() / channels as f32)
+            .collect()
+    };
+    let mut stretcher = stretch::TimeStretch::new(spec.sample_rate, rate)?;
+    let stretched = stretcher.process(&mono, true)?;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = hound::WavWriter::new(
+            &mut cursor,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: spec.sample_rate,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        for sample in stretched {
+            writer.write_sample((sample.clamp(-1.0, 1.0) * 32767.0).round() as i16)?;
+        }
+        writer.finalize()?;
+    }
+    Ok(cursor.into_inner())
+}
+
 async fn history(State(state): State<ServiceState>) -> Json<Vec<HistoryItem>> {
     Json(state.inner.read().await.history.clone())
 }
@@ -1404,6 +1574,7 @@ async fn regenerate_history(
             queue_policy: QueuePolicy::Replace,
             confirmed_long_text: true,
             speaking_pace,
+            ..Default::default()
         },
         Some((
             item.job.list_item_start_offsets,
@@ -1838,6 +2009,7 @@ async fn preview_voice(
             queue_policy: QueuePolicy::Replace,
             confirmed_long_text: true,
             speaking_pace: None,
+            ..Default::default()
         }),
     )
     .await
@@ -2712,6 +2884,15 @@ async fn submit_job_with_offsets(
             "speaking pace must be one of 0.75, 0.9, 1.0, 1.1, 1.25, or 1.5".into(),
         ));
     }
+    if submission
+        .playback_rate
+        .is_some_and(|value| !value.is_finite() || !(0.5..=3.0).contains(&value))
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "playback rate must be between 0.5 and 3.0".into(),
+        ));
+    }
     let mut inner = state.inner.write().await;
     if !config_path.is_file() {
         return Err((
@@ -2853,6 +3034,8 @@ async fn submit_job_with_offsets(
         },
         list_item_start_offsets,
         paragraph_break_start_offsets,
+        playback_rate: submission.playback_rate,
+        playback_enabled: submission.playback_enabled.unwrap_or(true),
     };
     inner.jobs.push_back(job.clone());
     drop(inner);
@@ -3189,6 +3372,8 @@ mod tests {
             speaking_pace: None,
             list_item_start_offsets: Vec::new(),
             paragraph_break_start_offsets: Vec::new(),
+            playback_rate: None,
+            playback_enabled: true,
         });
         let Json(snapshot) = snapshot(State(state)).await;
         assert_eq!(snapshot.playback.state, Some(JobState::Synthesizing));
@@ -3218,6 +3403,8 @@ mod tests {
             speaking_pace: None,
             list_item_start_offsets: Vec::new(),
             paragraph_break_start_offsets: Vec::new(),
+            playback_rate: None,
+            playback_enabled: true,
         };
         let mut inner = InnerState::default();
         inner.jobs.push_back(make_job(active_id, JobState::Playing));
@@ -3257,6 +3444,7 @@ mod tests {
             queue_policy: QueuePolicy::Append,
             confirmed_long_text: false,
             speaking_pace: None,
+            ..Default::default()
         };
         let job = SpeechJob {
             preset_voice_id: None,
@@ -3273,6 +3461,8 @@ mod tests {
             speaking_pace: submission.speaking_pace,
             list_item_start_offsets: Vec::new(),
             paragraph_break_start_offsets: Vec::new(),
+            playback_rate: None,
+            playback_enabled: true,
         };
         state.inner.write().await.jobs.push_back(job);
         state.persist().await.unwrap();
@@ -3300,6 +3490,8 @@ mod tests {
             speaking_pace: None,
             list_item_start_offsets: Vec::new(),
             paragraph_break_start_offsets: Vec::new(),
+            playback_rate: None,
+            playback_enabled: true,
         });
         let partial = directory
             .path()
@@ -3352,6 +3544,8 @@ mod tests {
             speaking_pace: None,
             list_item_start_offsets: Vec::new(),
             paragraph_break_start_offsets: Vec::new(),
+            playback_rate: None,
+            playback_enabled: true,
         });
         state.persist().await.unwrap();
         state.inner.write().await.settings.volume = 0.75;
@@ -3836,6 +4030,8 @@ for line in sys.stdin:
             speaking_pace: None,
             list_item_start_offsets: Vec::new(),
             paragraph_break_start_offsets: Vec::new(),
+            playback_rate: None,
+            playback_enabled: true,
         });
         stop(State(state.clone())).await.unwrap();
         assert!(state.synthesis_cancelled.load(Ordering::Relaxed));
@@ -3909,6 +4105,7 @@ for line in sys.stdin:
             queue_policy: QueuePolicy::Append,
             confirmed_long_text: false,
             speaking_pace: None,
+            ..Default::default()
         };
         let (_, Json(first)) = submit_job(State(state.clone()), Json(submission.clone()))
             .await
@@ -3949,6 +4146,7 @@ for line in sys.stdin:
                 source: SpeechSource::Api,
                 queue_policy: QueuePolicy::Append,
                 confirmed_long_text: false,
+                ..Default::default()
             }),
         )
         .await
@@ -4124,6 +4322,8 @@ for line in sys.stdin:
                 speaking_pace: None,
                 list_item_start_offsets: Vec::new(),
                 paragraph_break_start_offsets: Vec::new(),
+                playback_rate: None,
+                playback_enabled: true,
             };
             // Keep this synthesis out of the playback queue so the test never
             // opens an audio device. The normal synthesis path still runs.
@@ -4235,6 +4435,7 @@ for line in sys.stdin:
                 queue_policy: QueuePolicy::Append,
                 confirmed_long_text: false,
                 speaking_pace: None,
+                ..Default::default()
             }),
         )
         .await
@@ -4267,6 +4468,7 @@ for line in sys.stdin:
                 queue_policy: QueuePolicy::Append,
                 confirmed_long_text: false,
                 speaking_pace: pace,
+                ..Default::default()
             })
         };
         let (_, Json(job)) = submit_job(State(state.clone()), submission(None))
@@ -4371,6 +4573,7 @@ for line in sys.stdin:
             queue_policy: QueuePolicy::Replace,
             confirmed_long_text: false,
             speaking_pace: None,
+            ..Default::default()
         };
         let error = submit_job(State(state.clone()), Json(submission.clone()))
             .await
@@ -4401,6 +4604,7 @@ for line in sys.stdin:
                 queue_policy: QueuePolicy::Replace,
                 confirmed_long_text: false,
                 speaking_pace: None,
+                ..Default::default()
             }),
         )
         .await
@@ -4427,6 +4631,7 @@ for line in sys.stdin:
                     queue_policy: QueuePolicy::Append,
                     confirmed_long_text: false,
                     speaking_pace: None,
+                    ..Default::default()
                 }),
             )
             .await
@@ -4445,6 +4650,7 @@ for line in sys.stdin:
                 queue_policy: QueuePolicy::Replace,
                 confirmed_long_text: false,
                 speaking_pace: None,
+                ..Default::default()
             }),
         )
         .await
@@ -4573,6 +4779,7 @@ for line in sys.stdin:
                 queue_policy: QueuePolicy::Append,
                 confirmed_long_text: false,
                 speaking_pace: None,
+                ..Default::default()
             }),
         )
         .await
@@ -4603,6 +4810,7 @@ for line in sys.stdin:
                 queue_policy: QueuePolicy::Append,
                 confirmed_long_text: false,
                 speaking_pace: None,
+                ..Default::default()
             }),
         )
         .await
@@ -4638,6 +4846,8 @@ for line in sys.stdin:
                 speaking_pace: None,
                 list_item_start_offsets: Vec::new(),
                 paragraph_break_start_offsets: Vec::new(),
+                playback_rate: None,
+                playback_enabled: true,
             },
             audio_path: Some(path.display().to_string()),
             duration_seconds: Some(1.0),
@@ -4706,6 +4916,8 @@ for line in sys.stdin:
                 speaking_pace: None,
                 list_item_start_offsets: Vec::new(),
                 paragraph_break_start_offsets: Vec::new(),
+                playback_rate: None,
+                playback_enabled: true,
             },
             audio_path: None,
             duration_seconds: None,
@@ -4991,5 +5203,339 @@ for line in sys.stdin:
         assert!(
             write_pause_silence(&mut writer2, 16_000, 0.5, &cancelled, &mut |_| Ok(())).is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn job_lookup_cancellation_and_rate_validation_work_over_http() {
+        let state = ServiceState::default();
+        let token = state.api_token.to_string();
+        let read_token = state.api_read_token.to_string();
+        for invalid_rate in [0.4, 3.1, f64::NAN] {
+            let error = submit_job(
+                State(state.clone()),
+                Json(SpeechSubmission {
+                    text: "Invalid playback rate.".into(),
+                    playback_rate: Some(invalid_rate),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+
+        let (_, Json(job)) = submit_job(
+            State(state.clone()),
+            Json(SpeechSubmission {
+                text: "Read silently at custom speed.".into(),
+                playback_rate: Some(1.5),
+                playback_enabled: Some(false),
+                queue_policy: QueuePolicy::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(job.playback_rate, Some(1.5));
+        assert!(!job.playback_enabled);
+
+        let app = router(state.clone());
+        let fetched = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/jobs/{}", job.id))
+                    .header(header::AUTHORIZATION, format!("Bearer {read_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fetched.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(fetched.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let fetched_job: SpeechJob = serde_json::from_slice(&body).unwrap();
+        assert_eq!(fetched_job.id, job.id);
+        assert_eq!(fetched_job.playback_rate, Some(1.5));
+        assert!(!fetched_job.playback_enabled);
+
+        let read_cancel = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/jobs/{}", job.id))
+                    .header(header::AUTHORIZATION, format!("Bearer {read_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_cancel.status(), StatusCode::UNAUTHORIZED);
+
+        let cancel = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/jobs/{}", job.id))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            state.inner.read().await.jobs[0].state,
+            JobState::Cancelled
+        );
+
+        let synth_id = Uuid::new_v4();
+        state.inner.write().await.jobs.push_back(SpeechJob {
+            id: synth_id,
+            state: JobState::Synthesizing,
+            ..job.clone()
+        });
+        let cancel_active = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/jobs/{synth_id}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_active.status(), StatusCode::NO_CONTENT);
+        assert!(state.synthesis_cancelled.load(Ordering::Relaxed));
+
+        // History fallback lookup when a completed job is no longer in `jobs`.
+        let archived_id = Uuid::new_v4();
+        state.inner.write().await.history.push(HistoryItem {
+            job: SpeechJob {
+                id: archived_id,
+                state: JobState::Completed,
+                ..job
+            },
+            audio_path: None,
+            duration_seconds: None,
+            pinned: false,
+            spoken_chunks: Vec::new(),
+        });
+        let archived = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/jobs/{archived_id}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(archived.status(), StatusCode::OK);
+
+        let missing = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/jobs/{}", Uuid::new_v4()))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn export_history_audio_supports_original_and_stretched_rates_without_mutating_archive() {
+        let state = ServiceState::default();
+        let token = state.api_token.to_string();
+        let job_id = Uuid::new_v4();
+        let wav_path = state.audio_dir.join(format!("{job_id}.wav"));
+        let sample_rate = 16_000u32;
+        let original_frames = sample_rate as usize;
+        {
+            let mut writer = hound::WavWriter::create(
+                &wav_path,
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for i in 0..original_frames {
+                let sample =
+                    0.5 * (std::f32::consts::TAU * 220.0 * i as f32 / sample_rate as f32).sin();
+                writer
+                    .write_sample((sample * 32767.0).round() as i16)
+                    .unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        let original_bytes = fs::read(&wav_path).unwrap();
+        state.inner.write().await.history.push(HistoryItem {
+            job: SpeechJob {
+                preset_voice_id: None,
+                voice_mode: Default::default(),
+                model_id: None,
+                language: None,
+                id: job_id,
+                text: "Export test.".into(),
+                source: SpeechSource::Cli,
+                state: JobState::Completed,
+                created_at: chrono::Utc::now(),
+                error: None,
+                voice_profile_id: None,
+                speaking_pace: None,
+                list_item_start_offsets: Vec::new(),
+                paragraph_break_start_offsets: Vec::new(),
+                playback_rate: None,
+                playback_enabled: false,
+            },
+            audio_path: Some(wav_path.display().to_string()),
+            duration_seconds: Some(1.0),
+            pinned: false,
+            spoken_chunks: Vec::new(),
+        });
+
+        let app = router(state);
+        let unmodified = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/history/{job_id}/audio"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unmodified.status(), StatusCode::OK);
+        assert_eq!(
+            unmodified.headers().get(header::CONTENT_TYPE).unwrap(),
+            "audio/wav"
+        );
+        let unmodified_bytes = axum::body::to_bytes(unmodified.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(unmodified_bytes.as_ref(), original_bytes.as_slice());
+
+        let stretched = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/history/{job_id}/audio?rate=2.0"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stretched.status(), StatusCode::OK);
+        let stretched_bytes = axum::body::to_bytes(stretched.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let reader = hound::WavReader::new(std::io::Cursor::new(stretched_bytes.as_ref())).unwrap();
+        assert_eq!(reader.spec().sample_rate, sample_rate);
+        assert_eq!(reader.spec().channels, 1);
+        assert_eq!(reader.len() as usize, original_frames / 2);
+        // Archived file remains untouched at 1.0x.
+        assert_eq!(fs::read(&wav_path).unwrap(), original_bytes);
+
+        let invalid = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/history/{job_id}/audio?rate=4.0"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let missing = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/history/{}/audio", Uuid::new_v4()))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn silent_job_archives_audio_without_touching_audio_player() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = qwen_voice_test_state(directory.path());
+        fs::write(
+            directory.path().join("worker.py"),
+            r#"import json, pathlib, sys, wave
+print(json.dumps({"ready": True}), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    with wave.open(str(pathlib.Path(request["output"])), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "NONE"))
+        wav.writeframes(b"\0\0" * 1600)
+    print(json.dumps({"audio": {"sample_rate": 16000, "samples": [0.1] * 1600}}), flush=True)
+    print(json.dumps({"ok": True}), flush=True)
+"#,
+        )
+        .unwrap();
+        let voice_id = Uuid::new_v4();
+        state.inner.write().await.voices.push(VoiceProfile {
+            generated: false,
+            language: None,
+            generation_tuning: None,
+            reference_kind: sayit_protocol::VoiceReferenceKind::Audio,
+            id: voice_id,
+            name: "Silent Voice".into(),
+            model_id: "qwen3-tts".into(),
+            reference_audio_path: "reference.wav".into(),
+            reference_text: Some("Reference.".into()),
+            reference_duration_seconds: 4.0,
+            created_at: chrono::Utc::now(),
+            quality: VoiceQuality::default(),
+            refinement_steps: 5,
+        });
+        let job = SpeechJob {
+            preset_voice_id: None,
+            voice_mode: Default::default(),
+            model_id: Some("qwen3-tts".into()),
+            language: Some("en".into()),
+            id: Uuid::new_v4(),
+            text: "Generate without playing.".into(),
+            source: SpeechSource::Cli,
+            state: JobState::Synthesizing,
+            created_at: chrono::Utc::now(),
+            error: None,
+            voice_profile_id: Some(voice_id),
+            speaking_pace: Some(1.0),
+            list_item_start_offsets: Vec::new(),
+            paragraph_break_start_offsets: Vec::new(),
+            playback_rate: None,
+            playback_enabled: false,
+        };
+        state.inner.write().await.jobs.push_back(job.clone());
+        state.process_job(job.clone()).await;
+        assert_eq!(state.player.snapshot().job_id, None);
+        let inner = state.inner.read().await;
+        assert_eq!(inner.jobs[0].state, JobState::Completed);
+        assert_eq!(inner.history.len(), 1);
+        let audio_path = PathBuf::from(inner.history[0].audio_path.as_deref().unwrap());
+        assert!(audio_path.is_file());
     }
 }
