@@ -109,6 +109,10 @@ pub struct SpeechJob {
     pub voice_profile_id: Option<Uuid>,
     #[serde(default)]
     pub speaking_pace: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub list_item_start_offsets: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paragraph_break_start_offsets: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
