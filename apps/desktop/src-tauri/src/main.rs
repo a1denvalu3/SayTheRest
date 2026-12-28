@@ -18,29 +18,64 @@ mod ui_test;
 use selection::CaptureKind;
 
 const DEFAULT_SERVICE: &str = "http://127.0.0.1:55391/v1";
-fn service_url() -> &'static str {
-    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    URL.get_or_init(|| {
-        let value = std::env::var("SAYIT_SERVICE_URL").unwrap_or_else(|_| DEFAULT_SERVICE.into());
-        let parsed =
-            url::Url::parse(&value).expect("SAYIT_SERVICE_URL must be a localhost HTTP /v1 URL");
-        let local = match parsed.host() {
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            _ => false,
-        };
-        assert!(
-            local
-                && parsed.scheme() == "http"
-                && parsed.path().trim_end_matches('/') == "/v1"
-                && parsed.username().is_empty()
-                && parsed.password().is_none()
-                && parsed.query().is_none()
-                && parsed.fragment().is_none(),
-            "SAYIT_SERVICE_URL must be a localhost HTTP /v1 URL"
-        );
-        value.trim_end_matches('/').to_owned()
-    })
+
+fn validate_local_service_url(value: &str) -> Result<String, String> {
+    let parsed =
+        url::Url::parse(value).map_err(|_| "service URL must be a localhost HTTP /v1 URL")?;
+    let local = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    if !(local
+        && parsed.scheme() == "http"
+        && parsed.path().trim_end_matches('/') == "/v1"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none())
+    {
+        return Err("service URL must be a localhost HTTP /v1 URL".into());
+    }
+    Ok(value.trim_end_matches('/').to_owned())
+}
+
+fn service_url_cache() -> &'static RwLock<Option<String>> {
+    static CACHE: std::sync::OnceLock<RwLock<Option<String>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+fn invalidate_service_url_cache() {
+    if let Ok(mut guard) = service_url_cache().write() {
+        *guard = None;
+    }
+}
+
+fn service_url() -> String {
+    static ENV_OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if let Some(override_url) = ENV_OVERRIDE.get_or_init(|| {
+        std::env::var("SAYIT_SERVICE_URL").ok().map(|value| {
+            validate_local_service_url(&value)
+                .expect("SAYIT_SERVICE_URL must be a localhost HTTP /v1 URL")
+        })
+    }) {
+        return override_url.clone();
+    }
+    if let Ok(guard) = service_url_cache().read()
+        && let Some(cached) = guard.as_ref()
+    {
+        return cached.clone();
+    }
+    let discovered = std::fs::read(default_data_dir().join("service-endpoint.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|json| json.get("base_url").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|url| validate_local_service_url(&url).ok())
+        .unwrap_or_else(|| DEFAULT_SERVICE.to_owned());
+    if let Ok(mut guard) = service_url_cache().write() {
+        *guard = Some(discovered.clone());
+    }
+    discovered
 }
 fn desktop_test_mode() -> bool {
     cfg!(debug_assertions) && std::env::var("SAYIT_DESKTOP_TEST_MODE").as_deref() == Ok("1")
@@ -807,14 +842,30 @@ async fn service_get(
 }
 
 async fn read_service_resource(resource: &str) -> Result<Value, String> {
+    let requires_admin = resource == "tokens" || resource.starts_with("tokens/");
+    let build_request = |url: &str| -> Result<reqwest::RequestBuilder, String> {
+        if requires_admin {
+            authorized(http_client().get(url))
+        } else {
+            authorized_read(http_client().get(url))
+        }
+    };
     let url = format!("{}/{resource}", service_url());
-    let mut response = authorized_read(http_client().get(&url))?
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
+    let mut response = match build_request(&url)?.send().await {
+        Ok(res) => res,
+        Err(_) => {
+            invalidate_service_url_cache();
+            let retry_url = format!("{}/{resource}", service_url());
+            build_request(&retry_url)?
+                .send()
+                .await
+                .map_err(|error| error.to_string())?
+        }
+    };
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
         invalidate_cached_tokens();
-        response = authorized_read(http_client().get(&url))?
+        let retry_url = format!("{}/{resource}", service_url());
+        response = build_request(&retry_url)?
             .send()
             .await
             .map_err(|error| error.to_string())?;
@@ -886,10 +937,47 @@ async fn service_post(
 }
 
 #[tauri::command]
+async fn service_patch(
+    resource: String,
+    body: Option<Value>,
+    cache: tauri::State<'_, api_cache::SnapshotCache>,
+) -> Result<Option<Value>, String> {
+    let resource = safe_resource(&resource)?;
+    let url = format!("{}/{resource}", service_url());
+    let send = |body: &Option<Value>| -> Result<reqwest::RequestBuilder, String> {
+        let request = authorized(http_client().patch(&url))?;
+        Ok(match body {
+            Some(body) => request.json(body),
+            None => request,
+        })
+    };
+    let mut response = send(&body)?
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        invalidate_cached_tokens();
+        response = send(&body)?
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    let response = checked_service_response(response).await?;
+    cache.invalidate();
+    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn service_delete(
     resource: String,
     cache: tauri::State<'_, api_cache::SnapshotCache>,
-) -> Result<(), String> {
+) -> Result<Option<Value>, String> {
     let resource = safe_resource(&resource)?;
     let url = format!("{}/{resource}", service_url());
     let mut response = authorized(http_client().delete(&url))?
@@ -903,9 +991,160 @@ async fn service_delete(
             .await
             .map_err(|error| error.to_string())?;
     }
-    checked_service_response(response).await?;
+    let response = checked_service_response(response).await?;
     cache.invalidate();
+    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn service_info() -> Result<Value, String> {
+    invalidate_service_url_cache();
+    let base = service_url();
+    let health = http_client()
+        .get(format!("{base}/health"))
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await
+        .ok()
+        .filter(|res| res.status().is_success());
+    let health_json = match health {
+        Some(res) => res.json::<Value>().await.ok(),
+        None => None,
+    };
+    Ok(serde_json::json!({
+        "connected": health_json.is_some(),
+        "base_url": base,
+        "desktop_version": env!("CARGO_PKG_VERSION"),
+        "service_version": health_json.as_ref().and_then(|h| h.get("service_version")).cloned().unwrap_or(Value::Null),
+        "protocol_version": health_json.as_ref().and_then(|h| h.get("protocol_version")).cloned().unwrap_or(Value::Null),
+        "http_api_enabled": health_json.as_ref().and_then(|h| h.get("http_api_enabled")).and_then(Value::as_bool).unwrap_or(true),
+        "http_api_port": health_json.as_ref().and_then(|h| h.get("http_api_port")).and_then(Value::as_u64).unwrap_or(55391),
+    }))
+}
+
+#[tauri::command]
+async fn restart_service(cache: tauri::State<'_, api_cache::SnapshotCache>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(restart_platform_service)
+        .await
+        .map_err(|error| format!("service restart task failed: {error}"))??;
+    invalidate_service_url_cache();
+    invalidate_cached_tokens();
+    cache.invalidate();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        invalidate_service_url_cache();
+        let info = service_info().await?;
+        if info.get("connected").and_then(Value::as_bool) == Some(true) {
+            return Ok(info);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("timed out waiting for the restarted service to become ready".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restart_platform_service() -> Result<(), String> {
+    let has_systemd = std::process::Command::new("systemctl")
+        .args(["--user", "cat", "sayit.service"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if has_systemd {
+        let output = std::process::Command::new("systemctl")
+            .args(["--user", "restart", "sayit.service"])
+            .output()
+            .map_err(|error| format!("cannot run systemctl: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "failed to restart sayit.service: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        return Ok(());
+    }
+    let _ = std::process::Command::new("pkill")
+        .args(["-TERM", "-x", "sayit-service"])
+        .status();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let service_bin = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("sayit-service")))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("sayit-service"));
+    std::process::Command::new(&service_bin)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| format!("cannot launch {}: {error}", service_bin.display()))?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn restart_platform_service() -> Result<(), String> {
+    let _ = std::process::Command::new("schtasks.exe")
+        .args(["/End", "/TN", "sayIt"])
+        .status();
+    let _ = std::process::Command::new("taskkill.exe")
+        .args(["/IM", "sayit-service.exe", "/T", "/F"])
+        .status();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let started_task = std::process::Command::new("schtasks.exe")
+        .args(["/Run", "/TN", "sayIt"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !started_task {
+        let service_bin = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("sayit-service.exe")))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from("sayit-service.exe"));
+        std::process::Command::new(&service_bin)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|error| format!("cannot launch {}: {error}", service_bin.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn restart_platform_service() -> Result<(), String> {
+    Err("service restart is not supported on this platform".into())
+}
+
+#[tauri::command]
+async fn export_diagnostics(destination: String) -> Result<(), String> {
+    let destination = std::path::PathBuf::from(destination);
+    if destination.as_os_str().is_empty() || destination.is_dir() {
+        return Err("choose a destination JSON filename".into());
+    }
+    let url = format!("{}/diagnostics/export", service_url());
+    let mut response = authorized(http_client().get(&url))?
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        invalidate_cached_tokens();
+        response = authorized(http_client().get(&url))?
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    let response = checked_service_response(response).await?;
+    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+    std::fs::write(&destination, &bytes)
+        .map_err(|error| format!("cannot save diagnostic bundle: {error}"))
 }
 
 fn safe_resource(resource: &str) -> Result<&str, String> {
@@ -1278,7 +1517,11 @@ fn main() {
             presentation::quit_desktop,
             service_get,
             service_post,
+            service_patch,
             service_delete,
+            service_info,
+            restart_service,
+            export_diagnostics,
             export_history,
             desktop_diagnostics,
             desktop_settings,
@@ -1450,6 +1693,13 @@ mod tests {
     fn service_proxy_rejects_path_traversal() {
         assert!(safe_resource("../secrets").is_err());
         assert!(safe_resource("models/piper/install").is_ok());
+        assert_eq!(
+            validate_local_service_url("http://127.0.0.1:55400/v1/").unwrap(),
+            "http://127.0.0.1:55400/v1"
+        );
+        assert!(validate_local_service_url("https://127.0.0.1:55400/v1").is_err());
+        assert!(validate_local_service_url("http://example.com:55391/v1").is_err());
+        assert!(validate_local_service_url("http://127.0.0.1:55391/v2").is_err());
     }
 
     #[test]

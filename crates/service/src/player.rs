@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -41,6 +41,9 @@ pub struct PlayerSnapshot {
     pub error: Option<String>,
     pub spoken_chunks: Vec<PlaybackTextChunk>,
     pub preview_text: Option<String>,
+    pub first_playback_ms: Option<f64>,
+    pub rebuffering_ms: f64,
+    pub rebuffering_count: u32,
 }
 
 /// Retains original mono PCM for seeking. The device callback consumes ready
@@ -62,6 +65,11 @@ struct AudioBuffer {
     amplitude_frames: usize,
     spoken_chunks: Vec<PlaybackTextChunk>,
     preview_text: Option<String>,
+    started_at: Option<Instant>,
+    first_playback_at: Option<Instant>,
+    rebuffering_since: Option<Instant>,
+    rebuffering_total: Duration,
+    rebuffering_count: u32,
 }
 impl Default for AudioBuffer {
     fn default() -> Self {
@@ -82,6 +90,11 @@ impl Default for AudioBuffer {
             amplitude_frames: 0,
             spoken_chunks: Vec::new(),
             preview_text: None,
+            started_at: None,
+            first_playback_at: None,
+            rebuffering_since: None,
+            rebuffering_total: Duration::ZERO,
+            rebuffering_count: 0,
         }
     }
 }
@@ -92,6 +105,7 @@ impl AudioBuffer {
             rate,
             volume,
             status: PlayerStatus::Buffering,
+            started_at: Some(Instant::now()),
             ..Self::default()
         };
     }
@@ -156,6 +170,15 @@ impl AudioBuffer {
             };
             if self.status == PlayerStatus::Finished {
                 self.cursor = self.source.len() as f64;
+                if let Some(since) = self.rebuffering_since.take() {
+                    self.rebuffering_total += since.elapsed();
+                }
+            } else if self.status == PlayerStatus::Buffering
+                && self.first_playback_at.is_some()
+                && self.rebuffering_since.is_none()
+            {
+                self.rebuffering_since = Some(Instant::now());
+                self.rebuffering_count = self.rebuffering_count.saturating_add(1);
             }
         }
     }
@@ -201,6 +224,7 @@ enum Command {
     Stop(Reply),
     Abort(Uuid),
     Seek(f64, Reply),
+    Skip(f64, Reply),
     SetRate(f64, Reply),
     SetVolume(f64, Reply),
 }
@@ -324,6 +348,10 @@ impl PlaybackController {
         ensure!(seconds.is_finite(), "seconds must be finite");
         self.request(|reply| Command::Seek(seconds, reply))
     }
+    pub fn skip(&self, delta_seconds: f64) -> Result<()> {
+        ensure!(delta_seconds.is_finite(), "seconds must be finite");
+        self.request(|reply| Command::Skip(delta_seconds, reply))
+    }
     pub fn set_rate(&self, rate: f64) -> Result<()> {
         valid_rate(rate)?;
         self.request(|reply| Command::SetRate(rate, reply))
@@ -341,6 +369,15 @@ impl PlaybackController {
             .chunks(stride)
             .map(|chunk| chunk.iter().copied().fold(0.0, f32::max))
             .collect();
+        let first_playback_ms = match (state.started_at, state.first_playback_at) {
+            (Some(started), Some(first)) => Some(first.saturating_duration_since(started).as_secs_f64() * 1000.0),
+            _ => None,
+        };
+        let rebuffering_total = state.rebuffering_total
+            + state
+                .rebuffering_since
+                .map(|since| since.elapsed())
+                .unwrap_or_default();
         PlayerSnapshot {
             status: state.status,
             job_id: state.job_id,
@@ -353,6 +390,9 @@ impl PlaybackController {
             error: state.error.clone(),
             spoken_chunks: state.spoken_chunks.clone(),
             preview_text: state.preview_text.clone(),
+            first_playback_ms,
+            rebuffering_ms: rebuffering_total.as_secs_f64() * 1000.0,
+            rebuffering_count: state.rebuffering_count,
         }
     }
 }
@@ -435,10 +475,18 @@ impl Renderer {
                     || (final_block && !state.rendered.is_empty()))
             {
                 state.status = PlayerStatus::Playing;
+                if state.first_playback_at.is_none() {
+                    state.first_playback_at = Some(Instant::now());
+                } else if let Some(since) = state.rebuffering_since.take() {
+                    state.rebuffering_total += since.elapsed();
+                }
             }
             if final_block && state.rendered.is_empty() && state.status != PlayerStatus::Paused {
                 state.status = PlayerStatus::Finished;
                 state.cursor = state.source.len() as f64;
+                if let Some(since) = state.rebuffering_since.take() {
+                    state.rebuffering_total += since.elapsed();
+                }
             }
         }
     }
@@ -597,6 +645,20 @@ fn player_thread(
                     state.cursor = (seconds.max(0.0) * f64::from(state.sample_rate))
                         .min(state.source.len() as f64);
                     renderer.reset(&mut state);
+                    let _ = reply.send(Ok(()));
+                }
+                Command::Skip(delta_seconds, reply) => {
+                    let mut state = shared.lock().unwrap();
+                    if state.job_id.is_some() && state.sample_rate > 0 {
+                        if state.status == PlayerStatus::Finished {
+                            state.status = PlayerStatus::Paused;
+                        }
+                        let current_seconds = state.cursor / f64::from(state.sample_rate);
+                        let target_seconds = (current_seconds + delta_seconds).max(0.0);
+                        state.cursor = (target_seconds * f64::from(state.sample_rate))
+                            .min(state.source.len() as f64);
+                        renderer.reset(&mut state);
+                    }
                     let _ = reply.send(Ok(()));
                 }
                 Command::SetRate(rate, reply) => {

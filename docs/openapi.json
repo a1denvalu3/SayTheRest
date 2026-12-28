@@ -9,7 +9,17 @@
   "components": {
     "securitySchemes": {
       "readToken": { "type": "http", "scheme": "bearer", "description": "Read-only per-user token." },
-      "controlToken": { "type": "http", "scheme": "bearer", "description": "Read/write per-user token." }
+      "controlToken": { "type": "http", "scheme": "bearer", "description": "Read/write per-user token." },
+      "scopedToken": { "type": "http", "scheme": "bearer", "description": "Named automation token created via POST /v1/tokens with fine-grained scopes; stored on disk only as a SHA-256 digest and prefix." }
+    },
+    "parameters": {
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": false,
+        "description": "Optional printable ASCII key (up to 128 chars) on mutating requests. Replays with an identical payload return the cached response with Idempotency-Replayed: true; reusing the key with a different payload returns 409.",
+        "schema": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
     },
     "schemas": {
       "ModelVoiceCapabilities": {
@@ -65,6 +75,7 @@
           "source": { "type": "string", "enum": ["selection", "clipboard", "cli", "api", "history", "desktop"] },
           "queue_policy": { "type": "string", "enum": ["append", "replace", "interrupt"] },
           "confirmed_long_text": { "type": "boolean" },
+          "defer_long_text_confirmation": { "type": "boolean", "description": "When true and text exceeds the confirmation threshold without confirmed_long_text, queues the job in awaiting_confirmation state for POST /v1/jobs/{id}/confirm instead of returning 413." },
           "speaking_pace": { "type": ["number", "null"], "description": "Optional native generation pace for supported models." },
           "playback_rate": { "type": ["number", "null"], "minimum": 0.5, "maximum": 3.0, "description": "Optional per-request playback speed (0.5 to 3.0). Does not modify saved audio or the saved global playback speed." },
           "playback_enabled": { "type": ["boolean", "null"], "description": "Set to false to synthesize and archive WAV audio silently without playing it aloud." }
@@ -175,7 +186,45 @@
           "chunk_character_target": { "type": "integer", "minimum": 1, "maximum": 2000 },
           "chunk_delay_seconds": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
           "paragraph_pause_seconds": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-          "show_block_separators": { "type": "boolean" }
+          "show_block_separators": { "type": "boolean" },
+          "http_api_enabled": { "type": "boolean", "description": "Enable or disable named automation token access to the local HTTP API." },
+          "http_api_port": { "type": "integer", "minimum": 1024, "maximum": 65535, "description": "Configured localhost port for the background service (takes effect after restarting the service)." }
+        }
+      },
+      "VoiceUpdateRequest": {
+        "type": "object",
+        "properties": {
+          "name": { "type": ["string", "null"], "minLength": 1, "maxLength": 80 },
+          "reference_text": { "type": ["string", "null"], "minLength": 1, "maxLength": 2000 },
+          "refinement_steps": { "type": ["integer", "null"], "minimum": 3, "maximum": 8 },
+          "generation_tuning": { "anyOf": [{ "$ref": "#/components/schemas/VoiceGenerationTuning" }, { "type": "null" }] }
+        }
+      },
+      "ApiTokenScope": {
+        "type": "string",
+        "enum": ["read_state", "speak", "playback_control", "history_write", "voices_write", "models_write", "settings_write", "diagnostics_read", "tokens_admin"]
+      },
+      "ApiTokenCreateRequest": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "preset": { "type": ["string", "null"], "enum": ["read_only", "speech_control", "full_access", null] },
+          "scopes": { "type": "array", "items": { "$ref": "#/components/schemas/ApiTokenScope" } }
+        }
+      },
+      "SynthesisTimingMetrics": {
+        "type": "object",
+        "properties": {
+          "model_load_ms": { "type": "number" },
+          "voice_preparation_ms": { "type": "number" },
+          "first_audio_ms": { "type": ["number", "null"] },
+          "first_playback_ms": { "type": ["number", "null"] },
+          "rebuffering_ms": { "type": "number" },
+          "rebuffering_count": { "type": "integer" },
+          "total_ms": { "type": "number" },
+          "audio_duration_seconds": { "type": ["number", "null"] },
+          "realtime_factor": { "type": ["number", "null"] }
         }
       },
       "TextCleaningSettings": {
@@ -201,13 +250,22 @@
     "/state": { "get": { "summary": "Service and playback snapshot", "responses": { "200": { "description": "Current state" } } } },
     "/jobs": {
       "get": { "summary": "List speech jobs", "responses": { "200": { "description": "Jobs" } } },
-      "post": { "security": [{ "controlToken": [] }], "summary": "Queue speech with captured model, language, profile/preset, reading mode, and native speaking pace", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SpeechSubmission" } } } }, "responses": { "202": { "description": "Queued; job includes captured model, preset/profile, mode, and effective language" }, "409": { "description": "Model unavailable or incompatible/missing voice profile. Rejected requests do not replace queued work or interrupt playback." }, "413": { "description": "Long text requires confirmation" }, "422": { "description": "Invalid model ID, text, language, preset, voice combination, pace, or playback rate" } } }
+      "post": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }], "summary": "Queue speech with captured model, language, profile/preset, reading mode, and native speaking pace", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SpeechSubmission" } } } }, "responses": { "202": { "description": "Queued (or awaiting_confirmation when deferred); job includes captured model, preset/profile, mode, and effective language" }, "409": { "description": "Model unavailable, incompatible/missing voice profile, or conflicting Idempotency-Key payload. Rejected requests do not replace queued work or interrupt playback." }, "413": { "description": "Long text requires confirmation" }, "422": { "description": "Invalid model ID, text, language, preset, voice combination, pace, or playback rate" } } }
     },
     "/jobs/{id}": {
       "get": { "summary": "Fetch a single speech job by ID", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "format": "uuid" } }], "responses": { "200": { "description": "Job" }, "404": { "description": "Not found" } } },
-      "delete": { "security": [{ "controlToken": [] }], "summary": "Cancel a queued or active speech job", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "format": "uuid" } }], "responses": { "204": { "description": "Cancelled" }, "404": { "description": "Not found" } } }
+      "delete": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "format": "uuid" } }, { "$ref": "#/components/parameters/IdempotencyKey" }], "summary": "Cancel a queued, pending-confirmation, or active speech job", "responses": { "204": { "description": "Cancelled" }, "404": { "description": "Not found" } } }
     },
-    "/playback/{action}": { "post": { "security": [{ "controlToken": [] }], "summary": "Pause, resume, stop, seek, set rate, or set volume", "parameters": [{ "in": "path", "name": "action", "required": true, "schema": { "type": "string" } }], "responses": { "204": { "description": "Applied" } } } },
+    "/jobs/{id}/confirm": {
+      "post": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "format": "uuid" } }, { "$ref": "#/components/parameters/IdempotencyKey" }], "summary": "Confirm a long-text speech job awaiting confirmation and enqueue it", "responses": { "200": { "description": "Confirmed job" }, "404": { "description": "Not found" }, "409": { "description": "Job is already completed, failed, or cancelled" } } }
+    },
+    "/playback/clear": { "post": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "summary": "Clear active speech and let queued work continue", "responses": { "204": { "description": "Cleared" } } } },
+    "/playback/skip": { "post": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "summary": "Skip playback position forward or backward by a signed number of seconds", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["seconds"], "properties": { "seconds": { "type": "number" } } } } } }, "responses": { "204": { "description": "Skipped" }, "422": { "description": "Non-finite seconds" } } } },
+    "/playback/rate": {
+      "post": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "summary": "Set playback speed (0.5 to 3.0)", "responses": { "204": { "description": "Applied" } } },
+      "patch": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "summary": "Update playback speed (0.5 to 3.0)", "responses": { "204": { "description": "Applied" } } }
+    },
+    "/playback/{action}": { "post": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "summary": "Pause, resume, stop, clear, seek, skip, set rate, or set volume", "parameters": [{ "in": "path", "name": "action", "required": true, "schema": { "type": "string" } }], "responses": { "204": { "description": "Applied" } } } },
     "/models/{id}/backend": {"post": {"summary": "Prepare and select the Qwen native ONNX or PyTorch backend without changing saved voice IDs", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ModelBackendRequest"}}}}, "responses": {"202": {"description": "Asynchronous backend setup started; inspect model download progress"}, "422": {"description": "Unsupported model, backend, or precision"}}, "security": [{"controlToken": []}]}},
     "/models": { "get": { "summary": "Model catalog and installation state", "responses": { "200": { "description": "Models" } } } },
     "/models/{id}/language": { "post": { "security": [{ "controlToken": [] }], "summary": "Save an installed model's speech language without changing the selected voice profile", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string" } }], "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ModelLanguageRequest" } } } }, "responses": { "204": { "description": "Language saved; applies to new submissions" }, "422": { "description": "Unsupported language, unavailable model, or model without language selection" } } } },
@@ -220,8 +278,8 @@
     "/models/{id}/{action}": { "post": { "security": [{ "controlToken": [] }], "summary": "Install, cancel, select, or benchmark a model", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string" } }, { "in": "path", "name": "action", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "Benchmark report" }, "202": { "description": "Accepted" }, "204": { "description": "Applied" } } } },
     "/models/{id}": { "delete": { "security": [{ "controlToken": [] }], "summary": "Remove a model", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string" } }], "responses": { "204": { "description": "Removed" }, "409": { "description": "Select another model first, and finish or cancel this model's queued/active readings." } } } },
     "/voices": {
-      "get": { "summary": "List local voice profiles", "responses": { "200": { "description": "Voices" } } },
-      "post": { "security": [{ "controlToken": [] }], "summary": "Create a voice profile with speaker permission and a matching reference transcript", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VoiceCloneRequest" } } } }, "responses": { "201": { "description": "Created profile, including reference_text" }, "422": { "description": "Invalid reference audio, permission, or transcript; Qwen requires a nonblank transcript" } } }
+      "get": { "summary": "List local voice profiles (filterable by model_id or all=true)", "parameters": [{ "in": "query", "name": "model_id", "required": false, "schema": { "type": "string" } }, { "in": "query", "name": "all", "required": false, "schema": { "type": "boolean" } }], "responses": { "200": { "description": "Voices" } } },
+      "post": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }], "summary": "Create a voice profile with speaker permission and a matching reference transcript", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VoiceCloneRequest" } } } }, "responses": { "201": { "description": "Created profile, including reference_text" }, "422": { "description": "Invalid reference audio, permission, or transcript; Qwen requires a nonblank transcript" } } }
     },
     "/voices/import": {"post": {"summary": "Import an exported Phonon voice file", "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/VoiceImportRequest"}}}}, "responses": {"201": {"description": "Local voice profile with reference_kind=phonon-embedding and a private copy of the voice file"}, "409": {"description": "Select and install a Phonon model first"}, "422": {"description": "Invalid name, file, shape, or non-finite/silent speaker latents"}}, "security": [{"controlToken": []}]}},
     "/voices/discovery": {
@@ -235,14 +293,39 @@
     "/voices/{id}/generation": { "post": { "security": [{ "controlToken": [] }], "summary": "Save Qwen generation controls for future readings with this profile", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "format": "uuid" } }], "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VoiceGenerationTuning" } } } }, "responses": { "204": { "description": "Saved" }, "404": { "description": "Profile unknown" }, "409": { "description": "Profile uses a model without Qwen generation controls" }, "422": { "description": "Invalid generation controls" } } } },
     "/voices/{id}/transcript": { "post": { "security": [{ "controlToken": [] }], "summary": "Add or correct a saved voice profile's reference transcript", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "format": "uuid" } }], "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VoiceTranscriptRequest" } } } }, "responses": { "204": { "description": "Transcript saved for future generations" }, "404": { "description": "Voice profile not found" }, "422": { "description": "Transcript is blank or too long" } } } },
     "/voices/{id}/{action}": { "post": { "security": [{ "controlToken": [] }], "summary": "Select, preview, rename, or tune a voice", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string" } }, { "in": "path", "name": "action", "required": true, "schema": { "type": "string" } }], "responses": { "204": { "description": "Applied" }, "202": { "description": "Preview queued" } } } },
-    "/voices/{id}": { "delete": { "security": [{ "controlToken": [] }], "summary": "Delete a voice profile", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string" } }], "responses": { "204": { "description": "Deleted" } } } },
-    "/history": { "get": { "summary": "List local history", "responses": { "200": { "description": "History" } } } },
+    "/voices/{id}": {
+      "get": { "summary": "Fetch a single voice profile by ID", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "format": "uuid" } }], "responses": { "200": { "description": "Voice profile" }, "404": { "description": "Not found" } } },
+      "patch": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "format": "uuid" } }, { "$ref": "#/components/parameters/IdempotencyKey" }], "summary": "Update a voice profile's name, transcript, refinement steps, or generation tuning", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VoiceUpdateRequest" } } } }, "responses": { "200": { "description": "Updated voice profile" }, "404": { "description": "Not found" }, "422": { "description": "Validation error" } } },
+      "delete": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "summary": "Delete a voice profile", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "format": "uuid" } }], "responses": { "204": { "description": "Deleted" } } }
+    },
+    "/history": {
+      "get": { "summary": "List local history", "responses": { "200": { "description": "History" } } },
+      "delete": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "summary": "Clear all unpinned history entries and their managed audio while preserving pinned items", "responses": { "200": { "description": "Deleted and preserved counts" } } }
+    },
     "/history/{id}/audio": { "get": { "summary": "Download archived WAV audio with optional pitch-preserving export speed", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "format": "uuid" } }, { "in": "query", "name": "rate", "required": false, "schema": { "type": "number", "minimum": 0.5, "maximum": 3.0, "default": 1.0 } }], "responses": { "200": { "description": "audio/wav payload" }, "404": { "description": "History item or audio file not found" }, "422": { "description": "Invalid export rate" } } } },
-    "/history/{id}/{action}": { "post": { "security": [{ "controlToken": [] }], "summary": "Pin, replay, or regenerate history", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "format": "uuid" } }, { "in": "path", "name": "action", "required": true, "schema": { "type": "string" } }], "responses": { "204": { "description": "Applied" }, "202": { "description": "Queued" } } } },
-    "/history/{id}": { "delete": { "security": [{ "controlToken": [] }], "summary": "Delete history and archived audio", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "format": "uuid" } }], "responses": { "204": { "description": "Deleted" } } } },
+    "/history/{id}/{action}": { "post": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "summary": "Pin, replay, or regenerate history", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "format": "uuid" } }, { "in": "path", "name": "action", "required": true, "schema": { "type": "string" } }], "responses": { "204": { "description": "Applied" }, "202": { "description": "Queued" } } } },
+    "/history/{id}": {
+      "get": { "summary": "Fetch a single history entry by job ID", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "format": "uuid" } }], "responses": { "200": { "description": "History item" }, "404": { "description": "Not found" } } },
+      "delete": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "summary": "Delete history and archived audio", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "format": "uuid" } }], "responses": { "204": { "description": "Deleted" } } }
+    },
     "/settings": {
       "get": { "summary": "Read settings", "responses": { "200": { "description": "Settings" } } },
-      "post": { "security": [{ "controlToken": [] }], "summary": "Validate and update playback, native speaking pace, retention, storage, and lifecycle settings", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ServiceSettingsUpdate" } } } }, "responses": { "200": { "description": "Updated settings" } } }
+      "post": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }], "summary": "Validate and update playback, native speaking pace, retention, storage, HTTP API, and lifecycle settings", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ServiceSettingsUpdate" } } } }, "responses": { "200": { "description": "Updated settings" } } },
+      "patch": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }], "summary": "Partially update service settings", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ServiceSettingsUpdate" } } } }, "responses": { "200": { "description": "Updated settings" } } }
+    },
+    "/tokens": {
+      "get": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "summary": "List named API access token summaries (prefixes and scopes only; never secrets or digests)", "responses": { "200": { "description": "Token summaries" } } },
+      "post": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }], "summary": "Create a named scoped API token and return its one-time secret", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiTokenCreateRequest" } } } }, "responses": { "201": { "description": "Created token summary and one-time secret" }, "422": { "description": "Invalid name or empty scopes" } } }
+    },
+    "/tokens/{id}": {
+      "delete": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "summary": "Revoke a named API access token immediately", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "format": "uuid" } }], "responses": { "204": { "description": "Revoked" }, "404": { "description": "Not found" } } }
+    },
+    "/diagnostics": {
+      "get": { "summary": "Privacy-safe diagnostic event log and latest synthesis phase timings", "responses": { "200": { "description": "Diagnostics snapshot" } } },
+      "delete": { "security": [{ "controlToken": [] }, { "scopedToken": [] }], "summary": "Clear recorded diagnostic events and timing metrics", "responses": { "204": { "description": "Cleared" } } }
+    },
+    "/diagnostics/export": {
+      "get": { "summary": "Export a privacy-safe structured diagnostic JSON bundle (excludes spoken text, tokens, and local paths)", "responses": { "200": { "description": "application/json diagnostic bundle" } } }
     }
   }
 }

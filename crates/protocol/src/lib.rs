@@ -4,6 +4,15 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const DEFAULT_HTTP_API_PORT: u16 = 55391;
+
+fn default_http_api_enabled() -> bool {
+    true
+}
+
+fn default_http_api_port() -> u16 {
+    DEFAULT_HTTP_API_PORT
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ServiceEvent {
@@ -12,9 +21,27 @@ pub struct ServiceEvent {
     pub occurred_at: DateTime<Utc>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Health {
-    pub status: &'static str,
+    pub status: String,
+    pub protocol_version: u32,
+    #[serde(default)]
+    pub service_version: String,
+    #[serde(default = "default_http_api_enabled")]
+    pub http_api_enabled: bool,
+    #[serde(default = "default_http_api_port")]
+    pub http_api_port: u16,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ServiceEndpointInfo {
+    pub port: u16,
+    #[serde(default = "default_http_api_enabled")]
+    pub http_api_enabled: bool,
+    pub base_url: String,
+    #[serde(default)]
+    pub service_version: String,
+    #[serde(default)]
     pub protocol_version: u32,
 }
 
@@ -46,6 +73,8 @@ pub struct SpeechSubmission {
     pub queue_policy: QueuePolicy,
     #[serde(default)]
     pub confirmed_long_text: bool,
+    #[serde(default)]
+    pub defer_long_text_confirmation: bool,
     #[serde(default)]
     pub speaking_pace: Option<f64>,
     #[serde(default)]
@@ -84,6 +113,7 @@ pub enum SpeechSource {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {
+    AwaitingConfirmation,
     Queued,
     Synthesizing,
     Playing,
@@ -228,6 +258,10 @@ pub struct ServiceSettings {
     pub paragraph_pause_seconds: f64,
     #[serde(default)]
     pub show_block_separators: bool,
+    #[serde(default = "default_http_api_enabled")]
+    pub http_api_enabled: bool,
+    #[serde(default = "default_http_api_port")]
+    pub http_api_port: u16,
 }
 
 fn default_rewind_interval_seconds() -> u32 {
@@ -264,6 +298,8 @@ impl Default for ServiceSettings {
             chunk_delay_seconds: 0.0,
             paragraph_pause_seconds: 0.0,
             show_block_separators: false,
+            http_api_enabled: default_http_api_enabled(),
+            http_api_port: default_http_api_port(),
         }
     }
 }
@@ -285,6 +321,8 @@ pub struct ServiceSettingsUpdate {
     pub chunk_delay_seconds: Option<f64>,
     pub paragraph_pause_seconds: Option<f64>,
     pub show_block_separators: Option<bool>,
+    pub http_api_enabled: Option<bool>,
+    pub http_api_port: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -612,11 +650,231 @@ pub struct PinRequest {
     pub pinned: bool,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct VoiceUpdateRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub reference_text: Option<String>,
+    #[serde(default)]
+    pub refinement_steps: Option<u32>,
+    #[serde(default)]
+    pub generation_tuning: Option<VoiceGenerationTuning>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ClearHistoryResponse {
+    pub deleted: usize,
+    pub preserved_pinned: usize,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiTokenScope {
+    ReadState,
+    Speak,
+    PlaybackControl,
+    HistoryWrite,
+    VoicesWrite,
+    ModelsWrite,
+    SettingsWrite,
+    DiagnosticsRead,
+    TokensAdmin,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiTokenPreset {
+    ReadOnly,
+    SpeechControl,
+    FullAccess,
+}
+
+impl ApiTokenPreset {
+    pub fn scopes(self) -> Vec<ApiTokenScope> {
+        match self {
+            Self::ReadOnly => vec![ApiTokenScope::ReadState, ApiTokenScope::DiagnosticsRead],
+            Self::SpeechControl => vec![
+                ApiTokenScope::ReadState,
+                ApiTokenScope::Speak,
+                ApiTokenScope::PlaybackControl,
+            ],
+            Self::FullAccess => vec![
+                ApiTokenScope::ReadState,
+                ApiTokenScope::Speak,
+                ApiTokenScope::PlaybackControl,
+                ApiTokenScope::HistoryWrite,
+                ApiTokenScope::VoicesWrite,
+                ApiTokenScope::ModelsWrite,
+                ApiTokenScope::SettingsWrite,
+                ApiTokenScope::DiagnosticsRead,
+                ApiTokenScope::TokensAdmin,
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ApiTokenCreateRequest {
+    pub name: String,
+    #[serde(default)]
+    pub preset: Option<ApiTokenPreset>,
+    #[serde(default)]
+    pub scopes: Vec<ApiTokenScope>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ApiTokenSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub prefix: String,
+    pub scopes: Vec<ApiTokenScope>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ApiTokenCreated {
+    pub token: ApiTokenSummary,
+    pub secret: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticCategory {
+    Service,
+    Synthesis,
+    Playback,
+    Model,
+    Api,
+    Voice,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct SynthesisTimingMetrics {
+    pub model_load_ms: f64,
+    pub voice_preparation_ms: f64,
+    #[serde(default)]
+    pub first_audio_ms: Option<f64>,
+    #[serde(default)]
+    pub first_playback_ms: Option<f64>,
+    pub rebuffering_ms: f64,
+    pub rebuffering_count: u32,
+    pub total_ms: f64,
+    #[serde(default)]
+    pub audio_duration_seconds: Option<f64>,
+    #[serde(default)]
+    pub realtime_factor: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DiagnosticEvent {
+    pub id: u64,
+    pub occurred_at: DateTime<Utc>,
+    pub severity: DiagnosticSeverity,
+    pub category: DiagnosticCategory,
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<SynthesisTimingMetrics>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DiagnosticsSnapshot {
+    pub service_version: String,
+    pub protocol_version: u32,
+    pub uptime_seconds: u64,
+    pub platform: String,
+    pub architecture: String,
+    #[serde(default)]
+    pub active_model_id: Option<String>,
+    #[serde(default)]
+    pub inference_device: Option<InferenceDeviceStatus>,
+    #[serde(default)]
+    pub last_synthesis_timings: Option<SynthesisTimingMetrics>,
+    pub event_count: usize,
+    pub events: Vec<DiagnosticEvent>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DiagnosticSettingsSummary {
+    pub compute_device: String,
+    pub playback_rate: f64,
+    pub speaking_pace: f64,
+    pub volume: f64,
+    pub model_unload_delay_seconds: u64,
+    pub history_quota_bytes: u64,
+    pub history_retention_days: u32,
+    pub long_text_confirmation_characters: usize,
+    pub rewind_interval_seconds: u32,
+    pub forward_interval_seconds: u32,
+    pub chunk_character_target: usize,
+    pub chunk_delay_seconds: f64,
+    pub paragraph_pause_seconds: f64,
+    pub show_block_separators: bool,
+    pub text_cleaning_enabled: bool,
+    pub http_api_enabled: bool,
+    pub http_api_port: u16,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DiagnosticModelSummary {
+    pub id: String,
+    pub installed: bool,
+    pub selected: bool,
+    pub resident: bool,
+    #[serde(default)]
+    pub inference_backend: Option<String>,
+    #[serde(default)]
+    pub weight_precision: Option<String>,
+    #[serde(default)]
+    pub benchmark: Option<ModelBenchmark>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DiagnosticExportBundle {
+    pub schema_version: u32,
+    pub exported_at: DateTime<Utc>,
+    pub service_version: String,
+    pub protocol_version: u32,
+    pub uptime_seconds: u64,
+    pub platform: String,
+    pub architecture: String,
+    #[serde(default)]
+    pub active_model_id: Option<String>,
+    #[serde(default)]
+    pub inference_device: Option<InferenceDeviceStatus>,
+    pub settings: DiagnosticSettingsSummary,
+    pub models: Vec<DiagnosticModelSummary>,
+    #[serde(default)]
+    pub last_synthesis_timings: Option<SynthesisTimingMetrics>,
+    pub events: Vec<DiagnosticEvent>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ServiceSnapshot {
     #[serde(default)]
     pub inference_device: Option<InferenceDeviceStatus>,
     pub protocol_version: u32,
+    #[serde(default)]
+    pub service_version: String,
+    #[serde(default = "default_http_api_enabled")]
+    pub http_api_enabled: bool,
+    #[serde(default = "default_http_api_port")]
+    pub http_api_port: u16,
     pub active_model_id: Option<String>,
     pub queue_depth: usize,
     pub playback: PlaybackSnapshot,

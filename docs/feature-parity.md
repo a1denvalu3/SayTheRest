@@ -96,8 +96,8 @@ additional locales unadvertised pending native runtime and platform acceptance.
 ## Interfaces and operations
 
 - [x] Desktop onboarding, settings, diagnostics, updates, and launch-at-login.
-- [ ] CLI parity (core commands exist; per-request model/language/voice overrides, waiting, and skill discovery remain).
-- [x] Versioned localhost REST API with scoped bearer tokens, rate limiting, event stream, and OpenAPI document.
+- [x] CLI parity (per-request model/language/voice overrides, blocking wait, WAV export, service lifecycle commands, tabular output with `--json`, `--model` filter, and bundled skill discovery).
+- [x] Versioned localhost REST API with scoped named bearer tokens, `Idempotency-Key` support, rate limiting, event stream, privacy-safe diagnostics export, and OpenAPI document.
 - [x] Crash-safe job journal and service recovery.
 - [x] Linux packages and Windows installer that need neither Cargo nor Python.
 - [x] No analytics, cloud inference, passive clipboard monitoring, or unexpected network access.

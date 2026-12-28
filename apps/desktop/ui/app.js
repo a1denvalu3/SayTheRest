@@ -34,6 +34,7 @@ document.querySelectorAll('.nav-item').forEach(button => button.addEventListener
 
 async function get(resource){ return invoke('service_get',{resource}); }
 async function post(resource,body=null){ return invoke('service_post',{resource,body}); }
+async function patch(resource,body=null){ return invoke('service_patch',{resource,body}); }
 async function del(resource){ return invoke('service_delete',{resource}); }
 function toast(message){const el=$('#toast');el.textContent=message;el.classList.add('show');setTimeout(()=>el.classList.remove('show'),2600)}
 function time(value=0){const seconds=Math.max(0,Math.floor(value));return `${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`}
@@ -171,6 +172,67 @@ $('#speech-language').onchange=async event=>{
   catch(error){select.value=previous;toast(String(error))}
   finally{select.disabled=false}
 };
+const TOKEN_PRESET_SCOPES={
+  read_only:['read_state','diagnostics_read'],
+  speech_control:['read_state','speak','playback_control'],
+  full_access:['read_state','speak','playback_control','history_write','voices_write','models_write','settings_write','diagnostics_read','tokens_admin'],
+};
+function formatMs(ms){if(ms==null||!Number.isFinite(ms))return '—';return ms>=1000?`${(ms/1000).toFixed(2)} s`:`${Math.round(ms)} ms`}
+async function copyText(text,label){
+  try{await navigator.clipboard.writeText(text);toast(`${label} copied`)}
+  catch{const input=document.createElement('textarea');input.value=text;document.body.append(input);input.select();document.execCommand('copy');input.remove();toast(`${label} copied`)}
+}
+function renderServiceSettings(settings,info,tokens){
+  const connected=Boolean(info?.connected);
+  const baseUrl=info?.base_url||`http://127.0.0.1:${settings.http_api_port||55391}/v1`;
+  $('#service-status-label').textContent=connected?'Connected · background service running':'Service offline';
+  const versionParts=[];
+  if(info?.service_version)versionParts.push(`Service v${info.service_version}`);
+  if(info?.protocol_version!=null)versionParts.push(`Protocol v${info.protocol_version}`);
+  if(info?.desktop_version)versionParts.push(`Desktop v${info.desktop_version}`);
+  $('#service-version-label').textContent=versionParts.join(' · ');
+  $('#service-base-url').value=baseUrl;
+  const apiForm=$('#service-api-form');
+  apiForm.elements.http_api_enabled.checked=settings.http_api_enabled!==false;
+  apiForm.elements.http_api_port.value=String(settings.http_api_port||55391);
+  const activePort=info?.http_api_port||55391;
+  $('#service-port-note').textContent=connected&&Number(settings.http_api_port||55391)!==Number(activePort)
+    ?`Currently listening on port ${activePort}. Restart the service to apply port ${settings.http_api_port}.`
+    :'Restart the service after changing the port.';
+  const list=$('#token-list');
+  if(!tokens?.length){
+    list.innerHTML='<p class="empty">No named automation tokens yet.</p>';
+  }else{
+    list.innerHTML=tokens.map(token=>`<div class="token-row"><div class="token-row-meta"><strong>${escapeHtml(token.name)}</strong><small>${escapeHtml(token.prefix)}… · created ${new Date(token.created_at).toLocaleDateString()}${token.last_used_at?` · last used ${new Date(token.last_used_at).toLocaleString()}`:' · never used'}</small><div class="tags">${(token.scopes||[]).map(scope=>`<span class="tag">${escapeHtml(scope.replace(/_/g,' '))}</span>`).join('')}</div></div><button type="button" class="action secondary danger" data-revoke-token="${escapeHtml(token.id)}" data-token-name="${escapeHtml(token.name)}">Revoke</button></div>`).join('');
+    list.querySelectorAll('[data-revoke-token]').forEach(button=>button.onclick=async()=>{
+      const {revokeToken:id,tokenName}=button.dataset;
+      if(!window.confirm(`Revoke API token "${tokenName}"? Local scripts using it will lose access immediately.`))return;
+      button.disabled=true;
+      try{await del(`tokens/${id}`);toast('API token revoked');await renderSettings(await get('settings'))}
+      catch(error){button.disabled=false;toast(String(error))}
+    });
+  }
+}
+function renderDiagnosticsPanel(diagnostics,serviceDiag){
+  const device=snapshot?.inference_device||serviceDiag?.inference_device;
+  const timings=serviceDiag?.last_synthesis_timings;
+  const timingHtml=timings?`<div class="diagnostics-timings"><div class="timing-tile"><span>Model load</span><strong>${formatMs(timings.model_load_ms)}</strong></div><div class="timing-tile"><span>Voice prep</span><strong>${formatMs(timings.voice_preparation_ms)}</strong></div><div class="timing-tile"><span>First audio</span><strong>${formatMs(timings.first_audio_ms)}</strong></div><div class="timing-tile"><span>First playback</span><strong>${formatMs(timings.first_playback_ms)}</strong></div><div class="timing-tile"><span>Rebuffering</span><strong>${formatMs(timings.rebuffering_ms)} (${timings.rebuffering_count||0})</strong></div><div class="timing-tile"><span>Total</span><strong>${formatMs(timings.total_ms)}</strong></div><div class="timing-tile"><span>RTF</span><strong>${timings.realtime_factor!=null?`${timings.realtime_factor.toFixed(2)}×`:'—'}</strong></div></div>`:'';
+  const events=serviceDiag?.events||[];
+  const eventsHtml=`<div class="diagnostics-events"><h4>Recent privacy-safe events (${events.length})</h4><div class="diagnostics-event-list">${events.length?events.slice(0,50).map(ev=>`<div class="diagnostic-event-row"><span class="event-time">${new Date(ev.occurred_at).toLocaleTimeString()}</span><span class="severity-pill ${escapeHtml(ev.severity)}">${escapeHtml(ev.severity)}</span><span>${escapeHtml(ev.code)}</span><span class="event-msg">${escapeHtml(ev.message)}</span><span class="event-duration">${ev.duration_ms!=null?formatMs(ev.duration_ms):''}</span></div>`).join(''):'<p class="empty">No diagnostic events recorded yet.</p>'}</div></div>`;
+  $('#diagnostics').innerHTML=`<div class="diagnostics-header"><h3>Diagnostics</h3><div class="card-actions"><button id="export-diagnostics" type="button" class="action secondary">Export…</button><button id="clear-diagnostics" type="button" class="action secondary danger">Clear</button></div></div><dl><div><dt>Last inference</dt><dd>${escapeHtml(inferenceDeviceLabel(device))}${device?.dtype?` · ${escapeHtml(device.dtype)}`:''}</dd></div>${device?.fallback_reason?`<div><dt>CPU fallback</dt><dd>${escapeHtml(device.fallback_reason)}</dd></div>`:''}<div><dt>Platform</dt><dd>${escapeHtml(diagnostics.platform)} / ${escapeHtml(diagnostics.architecture)}</dd></div><div><dt>Desktop session</dt><dd>${escapeHtml(diagnostics.session)}</dd></div><div><dt>Selection access</dt><dd>${escapeHtml(diagnostics.selection_support)}</dd></div><div><dt>Launch at login</dt><dd>${diagnostics.launch_at_login_active?'Enabled':diagnostics.launch_at_login_requested?'Requested, but service is not enabled':'Disabled'}</dd></div><div><dt>Service credentials</dt><dd>${diagnostics.token_available?'Ready':'Unavailable'}</dd></div></dl>${timingHtml}${eventsHtml}`;
+  $('#export-diagnostics').onclick=async()=>{
+    try{
+      const destination=await saveFile({defaultPath:'sayit-diagnostics.json',filters:[{name:'JSON diagnostics',extensions:['json']}]});
+      if(!destination)return;
+      await invoke('export_diagnostics',{destination});
+      toast('Diagnostics exported');
+    }catch(error){toast(String(error))}
+  };
+  $('#clear-diagnostics').onclick=async()=>{
+    try{await del('diagnostics');toast('Diagnostic events cleared');await renderSettings(await get('settings'))}
+    catch(error){toast(String(error))}
+  };
+}
 async function renderSettings(settings){
   playbackView?.configure(settings);
   const form=$('#settings-form');
@@ -199,7 +261,17 @@ async function renderSettings(settings){
   const cleaning=settings.text_cleaning||{enabled:true,strip_markdown:true,strip_html:true,strip_code_blocks:true,strip_special_characters:true,normalize_whitespace:true};
   for(const name of ['enabled','strip_markdown','strip_html','strip_code_blocks','strip_special_characters','normalize_whitespace'])form.elements[name==='enabled'?'cleaning_enabled':name].checked=Boolean(cleaning[name]);
   syncCleaningControls(form);
-  const models=await get('models');const active=models.find(model=>model.selected);renderLanguageControl(active);form.elements.speaking_pace.disabled=!active?.supports_native_speaking_pace;$('#speaking-pace-note').textContent=active?.supports_native_speaking_pace?'Shapes phoneme timing in newly generated audio. Existing history is unchanged.':'The selected model does not expose native speaking pace; it uses its natural pace.';showShortcuts(await invoke('desktop_settings'));const diagnostics=await invoke('desktop_diagnostics');const device=snapshot?.inference_device;$('#diagnostics').innerHTML=`<h3>Diagnostics</h3><dl><div><dt>Last inference</dt><dd>${escapeHtml(inferenceDeviceLabel(device))}${device?.dtype?` · ${escapeHtml(device.dtype)}`:''}</dd></div>${device?.fallback_reason?`<div><dt>CPU fallback</dt><dd>${escapeHtml(device.fallback_reason)}</dd></div>`:''}<div><dt>Platform</dt><dd>${escapeHtml(diagnostics.platform)} / ${escapeHtml(diagnostics.architecture)}</dd></div><div><dt>Desktop session</dt><dd>${escapeHtml(diagnostics.session)}</dd></div><div><dt>Selection access</dt><dd>${escapeHtml(diagnostics.selection_support)}</dd></div><div><dt>Launch at login</dt><dd>${diagnostics.launch_at_login_active?'Enabled':diagnostics.launch_at_login_requested?'Requested, but service is not enabled':'Disabled'}</dd></div><div><dt>Service credentials</dt><dd>${diagnostics.token_available?'Ready':'Unavailable'}</dd></div></dl>`
+  const [models,desktopCfg,diagnostics,svcInfo,tokens,serviceDiag]=await Promise.all([
+    get('models'),
+    invoke('desktop_settings'),
+    invoke('desktop_diagnostics'),
+    invoke('service_info').catch(()=>null),
+    get('tokens').catch(()=>[]),
+    get('diagnostics').catch(()=>null),
+  ]);
+  const active=models.find(model=>model.selected);renderLanguageControl(active);form.elements.speaking_pace.disabled=!active?.supports_native_speaking_pace;$('#speaking-pace-note').textContent=active?.supports_native_speaking_pace?'Shapes phoneme timing in newly generated audio. Existing history is unchanged.':'The selected model does not expose native speaking pace; it uses its natural pace.';showShortcuts(desktopCfg);
+  renderServiceSettings(settings,svcInfo,tokens);
+  renderDiagnosticsPanel(diagnostics,serviceDiag);
 }
 
 function setRecordingUi(status){
@@ -288,6 +360,82 @@ $('#voice-form').onsubmit=async event=>{
   }catch(error){toast(String(error))}finally{button.disabled=false}
 };
 $('#history-search').oninput=()=>renderHistory(historyItems);
+$('#clear-history').onclick=async()=>{
+  if(!window.confirm('Clear all unpinned history entries? Pinned recordings will be kept.'))return;
+  try{
+    const result=await del('history');
+    toast(result?.deleted?`Cleared ${result.deleted} unpinned item${result.deleted===1?'':'s'}`:'No unpinned history to clear');
+    historyItems=await get('history');
+    renderHistory(historyItems);
+  }catch(error){toast(String(error))}
+};
+$('#copy-service-url').onclick=()=>copyText($('#service-base-url').value,'Base URL');
+$('#restart-service').onclick=async event=>{
+  const button=event.currentTarget;
+  button.disabled=true;
+  button.textContent='Restarting…';
+  try{
+    await invoke('restart_service');
+    toast('Background service restarted');
+    await refresh('settings');
+  }catch(error){toast(String(error))}
+  finally{button.disabled=false;button.textContent='Restart service'}
+};
+$('#service-api-form').onsubmit=async event=>{
+  event.preventDefault();
+  const data=new FormData(event.target);
+  try{
+    const updated=await patch('settings',{
+      http_api_enabled:data.get('http_api_enabled')==='on',
+      http_api_port:Number(data.get('http_api_port')),
+    });
+    await renderSettings(updated);
+    toast('Service API settings saved');
+  }catch(error){toast(String(error))}
+};
+function syncTokenPresetScopes(preset){
+  const scopes=TOKEN_PRESET_SCOPES[preset];
+  if(!scopes)return;
+  document.querySelectorAll('#token-create-form input[name="scope"]').forEach(input=>{
+    input.checked=scopes.includes(input.value);
+  });
+}
+$('#create-token-button').onclick=()=>{
+  const form=$('#token-create-form');
+  form.reset();
+  form.elements.preset.value='speech_control';
+  syncTokenPresetScopes('speech_control');
+  $('#token-create-dialog').showModal();
+};
+$('#cancel-token-create').onclick=()=>$('#token-create-dialog').close();
+$('#token-create-form').elements.preset.onchange=event=>syncTokenPresetScopes(event.target.value);
+document.querySelectorAll('#token-create-form input[name="scope"]').forEach(input=>{
+  input.onchange=()=>{$('#token-create-form').elements.preset.value='custom'};
+});
+$('#token-create-form').onsubmit=async event=>{
+  event.preventDefault();
+  const form=event.target;
+  const preset=form.elements.preset.value;
+  const scopes=Array.from(form.querySelectorAll('input[name="scope"]:checked')).map(input=>input.value);
+  if(!scopes.length){toast('Select at least one token scope');return}
+  const button=form.querySelector('[type="submit"]');
+  button.disabled=true;
+  try{
+    const created=await post('tokens',{
+      name:form.elements.name.value.trim(),
+      preset:preset==='custom'?null:preset,
+      scopes,
+    });
+    $('#token-create-dialog').close();
+    $('#created-token-secret').value=created.secret;
+    $('#token-secret-dialog').showModal();
+    await renderSettings(await get('settings'));
+  }catch(error){toast(String(error))}
+  finally{button.disabled=false}
+};
+$('#copy-created-token').onclick=()=>copyText($('#created-token-secret').value,'API token');
+$('#close-token-secret').onclick=()=>{$('#created-token-secret').value='';$('#token-secret-dialog').close()};
+$('#token-secret-dialog').addEventListener('close',()=>{$('#created-token-secret').value=''});
 $('#browse-voice-file').onclick=async()=>{
   try {
     const path=await window.__TAURI__.dialog.open({multiple:false,directory:false,filters:[{name:'Phonon voice',extensions:['safetensors']}]});
@@ -318,7 +466,7 @@ const visibilityReady=window.__TAURI__.event.listen('window-visibility',event=>{
 const sectionReady=window.__TAURI__.event.listen('show-section',event=>{const button=document.querySelector(`[data-view="${event.payload}"]`);if(button)button.click()});
 window.__SAYIT_APP_READY__=Promise.all([visibilityReady,sectionReady]);
 visibilityReady.then(()=>invoke('desktop_context')).then(context=>{if(!visibilityChanged)windowVisible=context.visible;playbackView.setVisible(windowVisible);if(windowVisible)refresh(document.querySelector('.nav-item.active').dataset.view);if(!context.testing){checkForUpdates();showOnboardingWhenNeeded()}});
-window.__TAURI__.event.listen('service-event',event=>{const resource=event.payload?.resource;if(!windowVisible||(resource==='playback'&&document.querySelector('.nav-item.active').dataset.view!=='player'))return;if(resource)pendingServiceResources.add(resource);if(serviceEventTimer)return;serviceEventTimer=setTimeout(()=>{serviceEventTimer=null;const section=document.querySelector('.nav-item.active').dataset.view;if(pendingServiceResources.has('settings'))settingsLoaded=false;const details=pendingServiceResources.has(section)||(section==='models'&&pendingServiceResources.has('models'))||(section==='voices'&&(pendingServiceResources.has('voices')||pendingServiceResources.has('models')||pendingServiceResources.has('settings')))||(section==='history'&&(pendingServiceResources.has('history')||pendingServiceResources.has('jobs')))||(section==='settings'&&(pendingServiceResources.has('settings')||pendingServiceResources.has('models')));pendingServiceResources.clear();refresh(section,details)},150)});
+window.__TAURI__.event.listen('service-event',event=>{const resource=event.payload?.resource;if(!windowVisible||(resource==='playback'&&document.querySelector('.nav-item.active').dataset.view!=='player'))return;if(resource)pendingServiceResources.add(resource);if(serviceEventTimer)return;serviceEventTimer=setTimeout(()=>{serviceEventTimer=null;const section=document.querySelector('.nav-item.active').dataset.view;if(pendingServiceResources.has('settings'))settingsLoaded=false;const details=pendingServiceResources.has(section)||(section==='models'&&pendingServiceResources.has('models'))||(section==='voices'&&(pendingServiceResources.has('voices')||pendingServiceResources.has('models')||pendingServiceResources.has('settings')))||(section==='history'&&(pendingServiceResources.has('history')||pendingServiceResources.has('jobs')))||(section==='settings'&&(pendingServiceResources.has('settings')||pendingServiceResources.has('models')||pendingServiceResources.has('tokens')||pendingServiceResources.has('diagnostics')));pendingServiceResources.clear();refresh(section,details)},150)});
 window.__TAURI__.event.listen('capture-status',event=>{const status=event.payload;if(status.ok){toast(`${status.kind==='selection'?'Selection':'Clipboard'} sent to speech`);refresh()}else{toast(status.error||'Text could not be captured')}});
 window.__TAURI__.event.listen('desktop-action-status',event=>{toast(event.payload.message||'Desktop action completed');refresh()});
 window.__TAURI__.event.listen('update-progress',event=>{const progress=event.payload;const percent=progress.total_bytes?Math.min(100,Math.round(progress.downloaded_bytes/progress.total_bytes*100)):0;$('#update-progress').hidden=false;$('#update-progress').classList.toggle('indeterminate',!progress.total_bytes);$('#update-progress').querySelector('span').style.width=`${percent}%`;$('#update-progress-label').textContent=progress.state==='installing'?'Installing and restarting…':progress.total_bytes?`Downloading · ${percent}%`:`Downloading · ${Math.round(progress.downloaded_bytes/1048576)} MB`});
