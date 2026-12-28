@@ -14,12 +14,14 @@ use sayit_core::{
     TextCleaningOptions, TtsEngine, clean_text, wav_duration_seconds,
 };
 use sayit_protocol::{
-    Health, HistoryItem, HuggingFaceModelImportRequest, InferenceDeviceStatus, JobState,
-    LocalModelImportRequest, ModelBenchmark, ModelDescriptor, PROTOCOL_VERSION, PinRequest,
-    PlaybackSnapshot, PlaybackTextChunk, QueuePolicy, ServiceEvent, ServiceSettings,
+    ApiTokenCreateRequest, ApiTokenCreated, ApiTokenSummary, ClearHistoryResponse,
+    DiagnosticCategory, DiagnosticSeverity, DiagnosticsSnapshot, Health, HistoryItem,
+    HuggingFaceModelImportRequest, InferenceDeviceStatus, JobState, LocalModelImportRequest,
+    ModelBenchmark, ModelDescriptor, PROTOCOL_VERSION, PinRequest, PlaybackSnapshot,
+    PlaybackTextChunk, QueuePolicy, ServiceEndpointInfo, ServiceEvent, ServiceSettings,
     ServiceSettingsUpdate, ServiceSnapshot, SpeechJob, SpeechSource, SpeechSubmission,
-    VoiceCloneRequest, VoiceProfile, VoiceQuality, VoiceRenameRequest, VoiceSynthesisMode,
-    VoiceTranscriptRequest, VoiceTuningRequest,
+    SynthesisTimingMetrics, VoiceCloneRequest, VoiceProfile, VoiceQuality, VoiceRenameRequest,
+    VoiceSynthesisMode, VoiceTranscriptRequest, VoiceTuningRequest, VoiceUpdateRequest,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -29,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -40,6 +42,8 @@ use tokio::{
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 use uuid::Uuid;
 
+mod diagnostics;
+mod idempotency;
 mod job_voice;
 mod model_manager;
 mod phonon_voices;
@@ -47,6 +51,7 @@ mod player;
 pub mod qwen_runtime;
 mod speech_blocks;
 mod stretch;
+mod tokens;
 mod voice_discovery;
 mod voice_modes;
 use model_manager::ModelManager;
@@ -56,6 +61,7 @@ use player::{PlaybackController, PlayerStatus};
 pub struct ServiceState {
     inner: Arc<RwLock<InnerState>>,
     notify: Arc<Notify>,
+    data_dir: PathBuf,
     store_path: PathBuf,
     audio_dir: PathBuf,
     voices_dir: PathBuf,
@@ -68,6 +74,10 @@ pub struct ServiceState {
     api_read_token: Arc<String>,
     api_auth_header: Arc<String>,
     api_read_auth_header: Arc<String>,
+    token_store: tokens::TokenStore,
+    idempotency: idempotency::IdempotencyStore,
+    diagnostics: diagnostics::DiagnosticsLog,
+    bound_port: Arc<AtomicU16>,
     rate_limits: Arc<Mutex<HashMap<&'static str, VecDeque<Instant>>>>,
     events: broadcast::Sender<ServiceEvent>,
     event_sequence: Arc<AtomicU64>,
@@ -267,6 +277,28 @@ impl ServiceState {
             write_persisted_state(&store_path, &inner, !recovered_from_backup)?;
         }
         let (events, _) = broadcast::channel(256);
+        let token_store = tokens::TokenStore::open(data_dir.join("api-tokens.json"))?;
+        let diagnostics = diagnostics::DiagnosticsLog::new();
+        diagnostics.record(
+            DiagnosticSeverity::Info,
+            DiagnosticCategory::Service,
+            "service.started",
+            "Local speech service initialized",
+            None,
+            inner.settings.active_model_id.clone(),
+            None,
+        );
+        if recovered_from_backup {
+            diagnostics.record(
+                DiagnosticSeverity::Warning,
+                DiagnosticCategory::Service,
+                "service.recovered_backup",
+                "Restored service state from backup journal",
+                None,
+                None,
+                None,
+            );
+        }
         Ok(Self {
             inference_runtime: InferenceRuntime::new(&data_dir),
             last_inference_device: Arc::new(Mutex::new(None)),
@@ -275,6 +307,7 @@ impl ServiceState {
             voice_studio_save: Arc::new(tokio::sync::Mutex::new(())),
             inner: Arc::new(RwLock::new(inner)),
             notify: Arc::new(Notify::new()),
+            data_dir,
             store_path,
             audio_dir,
             voices_dir,
@@ -285,11 +318,30 @@ impl ServiceState {
             api_read_auth_header: Arc::new(format!("Bearer {api_read_token}")),
             api_token: Arc::new(api_token),
             api_read_token: Arc::new(api_read_token),
+            token_store,
+            idempotency: idempotency::IdempotencyStore::new(),
+            diagnostics,
+            bound_port: Arc::new(AtomicU16::new(0)),
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
             events,
             event_sequence: Arc::new(AtomicU64::new(0)),
             resident_engine: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub async fn configured_http_api_port(&self) -> u16 {
+        self.inner.read().await.settings.http_api_port
+    }
+
+    pub async fn record_bound_port(&self, port: u16) -> Result<()> {
+        self.bound_port.store(port, Ordering::Relaxed);
+        let http_api_enabled = self.inner.read().await.settings.http_api_enabled;
+        write_endpoint_info(&self.data_dir, port, http_api_enabled)
+    }
+
+    fn effective_port(&self, configured_port: u16) -> u16 {
+        let bound = self.bound_port.load(Ordering::Relaxed);
+        if bound != 0 { bound } else { configured_port }
     }
 
     pub fn start_worker(&self) {
@@ -337,16 +389,32 @@ impl ServiceState {
                 continue;
             }
             let timeout = Duration::from_secs(delay_seconds);
-            let Ok(mut resident) = self.resident_engine.try_lock() else {
-                continue;
+            let unloaded = {
+                let Ok(mut resident) = self.resident_engine.try_lock() else {
+                    continue;
+                };
+                if resident
+                    .as_ref()
+                    .is_some_and(|slot| slot.last_used.elapsed() >= timeout)
+                {
+                    *resident = None;
+                    true
+                } else {
+                    false
+                }
             };
-            if resident
-                .as_ref()
-                .is_some_and(|slot| slot.last_used.elapsed() >= timeout)
-            {
-                *resident = None;
-                drop(resident);
+            if unloaded {
+                self.diagnostics.record(
+                    DiagnosticSeverity::Info,
+                    DiagnosticCategory::Model,
+                    "model.unloaded_idle",
+                    "Unloaded inactive resident model",
+                    None,
+                    self.inner.read().await.settings.active_model_id.clone(),
+                    None,
+                );
                 self.emit("models");
+                self.emit("diagnostics");
             }
         }
     }
@@ -471,7 +539,10 @@ impl ServiceState {
         let player = self.player.clone();
         let models = self.models.clone();
         let voice_job = job.clone();
-        let synthesis = tokio::task::spawn_blocking(move || -> Result<(PathBuf, f64)> {
+        let job_model_id = job.model_id.clone();
+        let diag_log = self.diagnostics.clone();
+        let job_start = Instant::now();
+        let synthesis = tokio::task::spawn_blocking(move || -> Result<(PathBuf, f64, SynthesisTimingMetrics)> {
             let mut config = job_voice::configuration(&models, &config_path, &voice_job)?;
             let mut reading_voice = voice_modes::ReadingVoice::new(job.voice_mode, &config)?;
             if let (EngineConfig::SherpaOnnxPocket(pocket), Some(steps)) =
@@ -505,21 +576,36 @@ impl ServiceState {
                 slot.last_used = Instant::now();
                 reload = false;
             }
+            let mut model_load_ms = 0.0;
             if reload {
                 // Release the previous model before the replacement allocates
                 // weights; assignment alone keeps both alive during loading.
                 *resident = None;
+                let load_start = Instant::now();
+                let engine = ManagedEngine::load(&config, &runtime, prefer_gpu)?;
+                model_load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
+                diag_log.record(
+                    DiagnosticSeverity::Info,
+                    DiagnosticCategory::Model,
+                    "model.loaded",
+                    "Loaded speech model into resident memory",
+                    Some(model_load_ms),
+                    job_model_id.clone(),
+                    None,
+                );
                 *resident = Some(ResidentEngineSlot {
                     config_path: config_path.clone(),
                     config_bytes,
                     sherpa_base_signature: sherpa_sig.map(|(sig, _)| sig),
-                    engine: ManagedEngine::load(&config, &runtime, prefer_gpu)?,
+                    engine,
                     last_used: Instant::now(),
                 });
             }
             let slot = resident
                 .as_mut()
                 .context("resident engine was not loaded")?;
+            let mut voice_preparation_ms = 0.0;
+            let mut first_audio_ms: Option<f64> = None;
             let result = (|| -> Result<()> {
                 let pending =
                     tempfile::NamedTempFile::new_in(output.parent().unwrap())?.into_temp_path();
@@ -542,7 +628,9 @@ impl ServiceState {
                         !cancelled.load(Ordering::Relaxed),
                         "speech generation cancelled"
                     );
+                    let prep_start = Instant::now();
                     reading_voice.prepare(&slot.engine, block.paragraph, &cancelled)?;
+                    voice_preparation_ms += prep_start.elapsed().as_secs_f64() * 1000.0;
                     let generated_reference = reading_voice.reference();
                     if playback_enabled {
                         player.text_block(job.id, block.start, block.end, false)?;
@@ -572,6 +660,10 @@ impl ServiceState {
                                 archive_rate.is_none_or(|rate| rate == sample_rate),
                                 "sample rate changed between speech blocks"
                             );
+                            if !samples.is_empty() && first_audio_ms.is_none() {
+                                first_audio_ms =
+                                    Some(job_start.elapsed().as_secs_f64() * 1000.0);
+                            }
                             if archive.is_none() {
                                 archive = Some(hound::WavWriter::create(
                                     &pending,
@@ -639,19 +731,52 @@ impl ServiceState {
             result?;
             slot.last_used = Instant::now();
             let duration = wav_duration_seconds(&output)?;
-            Ok((output, duration))
+            let total_ms = job_start.elapsed().as_secs_f64() * 1000.0;
+            let metrics = SynthesisTimingMetrics {
+                model_load_ms: diagnostics::round_ms(model_load_ms),
+                voice_preparation_ms: diagnostics::round_ms(voice_preparation_ms),
+                first_audio_ms: first_audio_ms.map(diagnostics::round_ms),
+                first_playback_ms: None,
+                rebuffering_ms: 0.0,
+                rebuffering_count: 0,
+                total_ms: diagnostics::round_ms(total_ms),
+                audio_duration_seconds: Some((duration * 1000.0).round() / 1000.0),
+                realtime_factor: (duration > 0.0)
+                    .then(|| ((total_ms / 1000.0) / duration * 1000.0).round() / 1000.0),
+            };
+            Ok((output, duration, metrics))
         })
         .await
         .unwrap_or_else(|error| Err(anyhow::anyhow!("synthesis worker crashed: {error}")));
         match synthesis {
-            Ok((path, duration)) => {
+            Ok((path, duration, mut metrics)) => {
                 if !playback_enabled {
+                    self.diagnostics.record(
+                        DiagnosticSeverity::Info,
+                        DiagnosticCategory::Synthesis,
+                        "synthesis.completed",
+                        "Speech synthesis completed silently",
+                        Some(metrics.total_ms),
+                        job.model_id.clone(),
+                        Some(metrics),
+                    );
+                    self.emit("diagnostics");
                     self.finish_job(job.id, Ok((path, duration))).await;
                     return;
                 }
                 if let Err(error) = self.player.finish_stream(job.id) {
                     let _ = self.player.abort_stream(job.id);
                     let _ = fs::remove_file(path);
+                    self.diagnostics.record(
+                        DiagnosticSeverity::Error,
+                        DiagnosticCategory::Playback,
+                        "playback.finish_failed",
+                        "Failed to finalize audio playback stream",
+                        Some(metrics.total_ms),
+                        job.model_id.clone(),
+                        Some(metrics),
+                    );
+                    self.emit("diagnostics");
                     self.finish_job(job.id, Err(error)).await;
                     return;
                 }
@@ -666,11 +791,61 @@ impl ServiceState {
                 self.emit("jobs");
                 self.emit("playback");
                 self.wait_for_playback(job.id, path, duration).await;
+                let snap = self.player.snapshot();
+                if snap.job_id == Some(job.id) {
+                    metrics.first_playback_ms = snap.first_playback_ms.map(diagnostics::round_ms);
+                    metrics.rebuffering_ms = diagnostics::round_ms(snap.rebuffering_ms);
+                    metrics.rebuffering_count = snap.rebuffering_count;
+                }
+                if metrics.rebuffering_count > 0 {
+                    self.diagnostics.record(
+                        DiagnosticSeverity::Warning,
+                        DiagnosticCategory::Playback,
+                        "playback.rebuffering",
+                        "Playback rebuffered while waiting for speech generation",
+                        Some(metrics.rebuffering_ms),
+                        job.model_id.clone(),
+                        None,
+                    );
+                }
+                self.diagnostics.record(
+                    DiagnosticSeverity::Info,
+                    DiagnosticCategory::Synthesis,
+                    "synthesis.completed",
+                    "Speech synthesis and playback completed",
+                    Some(metrics.total_ms),
+                    job.model_id.clone(),
+                    Some(metrics),
+                );
+                self.emit("diagnostics");
             }
             Err(error) => {
                 if playback_enabled {
                     let _ = self.player.abort_stream(job.id);
                 }
+                let elapsed = job_start.elapsed().as_secs_f64() * 1000.0;
+                if self.synthesis_cancelled.load(Ordering::Relaxed) {
+                    self.diagnostics.record(
+                        DiagnosticSeverity::Info,
+                        DiagnosticCategory::Synthesis,
+                        "synthesis.cancelled",
+                        "Speech synthesis was cancelled",
+                        Some(elapsed),
+                        job.model_id.clone(),
+                        None,
+                    );
+                } else {
+                    self.diagnostics.record(
+                        DiagnosticSeverity::Error,
+                        DiagnosticCategory::Synthesis,
+                        "synthesis.failed",
+                        "Speech synthesis failed",
+                        Some(elapsed),
+                        job.model_id.clone(),
+                        None,
+                    );
+                }
+                self.emit("diagnostics");
                 self.finish_job(job.id, Err(error)).await;
             }
         }
@@ -1045,11 +1220,14 @@ pub fn router(state: ServiceState) -> Router {
         .route("/v1/state", get(snapshot))
         .route("/v1/jobs", get(jobs).post(submit_job))
         .route("/v1/jobs/{id}", get(get_job).delete(cancel_job))
+        .route("/v1/jobs/{id}/confirm", post(confirm_job))
         .route("/v1/playback/pause", post(pause))
         .route("/v1/playback/resume", post(resume))
         .route("/v1/playback/stop", post(stop))
+        .route("/v1/playback/clear", post(clear_playback))
         .route("/v1/playback/seek", post(seek))
-        .route("/v1/playback/rate", post(set_rate))
+        .route("/v1/playback/skip", post(skip_playback))
+        .route("/v1/playback/rate", post(set_rate).patch(set_rate))
         .route("/v1/playback/volume", post(set_volume))
         .route("/v1/models", get(models))
         .route("/v1/models/imports/local", post(import_local_model))
@@ -1098,40 +1276,105 @@ pub fn router(state: ServiceState) -> Router {
         .route("/v1/voices/{id}/rename", post(rename_voice))
         .route("/v1/voices/{id}/transcript", post(update_voice_transcript))
         .route("/v1/voices/{id}/tune", post(tune_voice))
-        .route("/v1/voices/{id}", axum::routing::delete(delete_voice))
-        .route("/v1/history", get(history))
+        .route(
+            "/v1/voices/{id}",
+            get(get_voice).patch(patch_voice).delete(delete_voice),
+        )
+        .route("/v1/history", get(history).delete(clear_history))
         .route("/v1/history/{id}/audio", get(export_history_audio))
         .route("/v1/history/{id}/pin", post(pin_history))
         .route("/v1/history/{id}/replay", post(replay_history))
         .route("/v1/history/{id}/regenerate", post(regenerate_history))
-        .route("/v1/history/{id}", axum::routing::delete(delete_history))
-        .route("/v1/settings", get(settings).post(update_settings))
+        .route(
+            "/v1/history/{id}",
+            get(get_history_item).delete(delete_history),
+        )
+        .route(
+            "/v1/settings",
+            get(settings).post(update_settings).patch(update_settings),
+        )
+        .route("/v1/tokens", get(list_tokens).post(create_token))
+        .route("/v1/tokens/{id}", axum::routing::delete(revoke_token))
+        .route(
+            "/v1/diagnostics",
+            get(get_diagnostics).delete(clear_diagnostics),
+        )
+        .route("/v1/diagnostics/export", get(export_diagnostics))
+        .layer(middleware::from_fn_with_state(
+            state.idempotency.clone(),
+            idempotency::middleware,
+        ))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .with_state(state)
 }
 
 async fn require_auth(
     State(state): State<ServiceState>,
-    request: Request<Body>,
+    mut request: Request<Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    if request.uri().path() == "/v1/health" {
+    let path = request.uri().path().to_owned();
+    if path == "/v1/health" {
         return Ok(next.run(request).await);
     }
+    let method = request.method().clone();
     let supplied = request
         .headers()
         .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok());
-    let scope = if supplied == Some(state.api_auth_header.as_str()) {
-        "control"
-    } else if supplied == Some(state.api_read_auth_header.as_str())
-        && request.method() == axum::http::Method::GET
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let (scope, principal) = if supplied.as_deref() == Some(state.api_auth_header.as_str()) {
+        ("control", "internal-control".to_owned())
+    } else if supplied.as_deref() == Some(state.api_read_auth_header.as_str())
+        && method == axum::http::Method::GET
+        && path != "/v1/tokens"
+        && !path.starts_with("/v1/tokens/")
     {
-        "read"
+        ("read", "internal-read".to_owned())
+    } else if let Some(secret) = supplied
+        .as_deref()
+        .and_then(|header| header.strip_prefix("Bearer "))
+        && let Some((token_id, granted_scopes)) = state.token_store.authenticate(secret)
+    {
+        let api_enabled = state.inner.read().await.settings.http_api_enabled;
+        if !api_enabled {
+            state.diagnostics.record(
+                DiagnosticSeverity::Warning,
+                DiagnosticCategory::Api,
+                "api.disabled_rejected",
+                "Rejected automation token while local HTTP API is disabled",
+                None,
+                None,
+                None,
+            );
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let needed = tokens::required_scope(&method, &path);
+        if !granted_scopes.contains(&needed) {
+            state.diagnostics.record(
+                DiagnosticSeverity::Warning,
+                DiagnosticCategory::Api,
+                "api.scope_rejected",
+                "Rejected API token lacking required scope",
+                None,
+                None,
+                None,
+            );
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let bucket = if method == axum::http::Method::GET {
+            "read"
+        } else {
+            "control"
+        };
+        (bucket, format!("token:{token_id}"))
     } else {
         return Err(StatusCode::UNAUTHORIZED);
     };
     state.record_api_request(scope)?;
+    request
+        .extensions_mut()
+        .insert(idempotency::AuthPrincipal(principal));
     Ok(next.run(request).await)
 }
 
@@ -1156,17 +1399,53 @@ fn load_or_create_named_token(data_dir: &std::path::Path, filename: &str) -> Res
     Ok(token)
 }
 
+fn write_endpoint_info(data_dir: &Path, port: u16, http_api_enabled: bool) -> Result<()> {
+    let info = ServiceEndpointInfo {
+        port,
+        http_api_enabled,
+        base_url: format!("http://127.0.0.1:{port}/v1"),
+        service_version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+    };
+    let path = data_dir.join("service-endpoint.json");
+    let temp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(&info)?;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&temp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
+    }
+    replace_file(&temp, &path)?;
+    Ok(())
+}
+
 pub async fn serve(listener: TcpListener, state: ServiceState) -> Result<()> {
+    if let Ok(local_addr) = listener.local_addr() {
+        let _ = state.record_bound_port(local_addr.port()).await;
+    }
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
 }
 
-async fn health() -> Json<Health> {
+async fn health(State(state): State<ServiceState>) -> Json<Health> {
+    let settings = &state.inner.read().await.settings;
+    let port = state.effective_port(settings.http_api_port);
     Json(Health {
-        status: "ok",
+        status: "ok".into(),
         protocol_version: PROTOCOL_VERSION,
+        service_version: env!("CARGO_PKG_VERSION").to_owned(),
+        http_api_enabled: settings.http_api_enabled,
+        http_api_port: port,
     })
 }
 
@@ -1249,9 +1528,13 @@ async fn snapshot(State(state): State<ServiceState>) -> Json<ServiceSnapshot> {
     } else {
         player.spoken_chunks
     };
+    let active_port = state.effective_port(inner.settings.http_api_port);
     Json(ServiceSnapshot {
         inference_device: state.last_inference_device.lock().unwrap().clone(),
         protocol_version: PROTOCOL_VERSION,
+        service_version: env!("CARGO_PKG_VERSION").to_owned(),
+        http_api_enabled: inner.settings.http_api_enabled,
+        http_api_port: active_port,
         active_model_id: inner.settings.active_model_id.clone(),
         queue_depth: inner
             .jobs
@@ -1392,7 +1675,7 @@ async fn cancel_job(
             return Err((StatusCode::NOT_FOUND, "speech job not found".into()));
         };
         match job.state {
-            JobState::Queued => {
+            JobState::AwaitingConfirmation | JobState::Queued => {
                 job.state = JobState::Cancelled;
             }
             JobState::Synthesizing => {
@@ -1418,6 +1701,39 @@ async fn cancel_job(
         state.emit("playback");
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn confirm_job(
+    State(state): State<ServiceState>,
+    RoutePath(id): RoutePath<Uuid>,
+) -> Result<Json<SpeechJob>, (StatusCode, String)> {
+    let (job, transitioned) = {
+        let mut inner = state.inner.write().await;
+        let Some(job) = inner.jobs.iter_mut().find(|job| job.id == id) else {
+            return Err((StatusCode::NOT_FOUND, "speech job not found".into()));
+        };
+        match job.state {
+            JobState::AwaitingConfirmation => {
+                job.state = JobState::Queued;
+                (job.clone(), true)
+            }
+            JobState::Queued | JobState::Synthesizing | JobState::Playing | JobState::Paused => {
+                (job.clone(), false)
+            }
+            JobState::Completed | JobState::Failed | JobState::Cancelled => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "speech job can no longer be confirmed".into(),
+                ));
+            }
+        }
+    };
+    if transitioned {
+        state.persist().await.map_err(internal_error)?;
+        state.notify.notify_one();
+        state.emit("jobs");
+    }
+    Ok(Json(job))
 }
 
 #[derive(Deserialize)]
@@ -1515,6 +1831,64 @@ fn render_exported_wav(source: &Path, rate: f64) -> Result<Vec<u8>> {
 
 async fn history(State(state): State<ServiceState>) -> Json<Vec<HistoryItem>> {
     Json(state.inner.read().await.history.clone())
+}
+
+async fn get_history_item(
+    State(state): State<ServiceState>,
+    RoutePath(id): RoutePath<Uuid>,
+) -> Result<Json<HistoryItem>, (StatusCode, String)> {
+    state
+        .inner
+        .read()
+        .await
+        .history
+        .iter()
+        .find(|item| item.job.id == id)
+        .cloned()
+        .map(Json)
+        .ok_or((StatusCode::NOT_FOUND, "history item not found".into()))
+}
+
+async fn clear_history(
+    State(state): State<ServiceState>,
+) -> Result<Json<ClearHistoryResponse>, (StatusCode, String)> {
+    let (removed_items, preserved_pinned) = {
+        let mut inner = state.inner.write().await;
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(inner.history.len());
+        for item in inner.history.drain(..) {
+            if item.pinned {
+                kept.push(item);
+            } else {
+                removed.push(item);
+            }
+        }
+        let preserved = kept.len();
+        inner.history = kept;
+        (removed, preserved)
+    };
+    let deleted = removed_items.len();
+    for item in &removed_items {
+        remove_archived_audio(item, &state.audio_dir);
+    }
+    if deleted > 0 {
+        state.persist().await.map_err(internal_error)?;
+        state.diagnostics.record(
+            DiagnosticSeverity::Info,
+            DiagnosticCategory::Service,
+            "history.cleared",
+            "Cleared unpinned history entries",
+            None,
+            None,
+            None,
+        );
+        state.emit("history");
+        state.emit("diagnostics");
+    }
+    Ok(Json(ClearHistoryResponse {
+        deleted,
+        preserved_pinned,
+    }))
 }
 
 async fn pin_history(
@@ -1829,6 +2203,12 @@ async fn update_settings(
             "long-text threshold must be between 500 and 1,000,000 characters".into(),
         ));
     }
+    if update.http_api_port.is_some_and(|port| port < 1024) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "HTTP API port must be between 1024 and 65535".into(),
+        ));
+    }
     let mut inner = state.inner.write().await;
     let compute_changed = update
         .compute_device
@@ -1879,8 +2259,18 @@ async fn update_settings(
     if let Some(value) = update.show_block_separators {
         inner.settings.show_block_separators = value;
     }
+    if let Some(value) = update.http_api_enabled {
+        inner.settings.http_api_enabled = value;
+    }
+    if let Some(value) = update.http_api_port {
+        inner.settings.http_api_port = value;
+    }
     let settings = inner.settings.clone();
     drop(inner);
+    let bound = state.bound_port.load(Ordering::Relaxed);
+    if bound != 0 {
+        let _ = write_endpoint_info(&state.data_dir, bound, settings.http_api_enabled);
+    }
     if compute_changed {
         if let Ok(mut resident) = state.resident_engine.try_lock() {
             *resident = None;
@@ -1905,17 +2295,149 @@ async fn update_settings(
     Ok(Json(settings))
 }
 
-async fn voices(State(state): State<ServiceState>) -> Json<Vec<VoiceProfile>> {
+#[derive(Default, Deserialize)]
+struct VoicesQuery {
+    #[serde(default)]
+    model_id: Option<String>,
+    #[serde(default)]
+    all: Option<bool>,
+}
+
+async fn voices(
+    State(state): State<ServiceState>,
+    Query(query): Query<VoicesQuery>,
+) -> Json<Vec<VoiceProfile>> {
     let inner = state.inner.read().await;
-    let active_model = inner.settings.active_model_id.as_deref();
+    if query.all == Some(true) {
+        return Json(inner.voices.clone());
+    }
+    let target_model = query
+        .model_id
+        .as_deref()
+        .or(inner.settings.active_model_id.as_deref());
     Json(
         inner
             .voices
             .iter()
-            .filter(|voice| Some(voice.model_id.as_str()) == active_model)
+            .filter(|voice| Some(voice.model_id.as_str()) == target_model)
             .cloned()
             .collect(),
     )
+}
+
+async fn get_voice(
+    State(state): State<ServiceState>,
+    RoutePath(id): RoutePath<Uuid>,
+) -> Result<Json<VoiceProfile>, (StatusCode, String)> {
+    state
+        .inner
+        .read()
+        .await
+        .voices
+        .iter()
+        .find(|voice| voice.id == id)
+        .cloned()
+        .map(Json)
+        .ok_or((StatusCode::NOT_FOUND, "voice profile not found".into()))
+}
+
+async fn patch_voice(
+    State(state): State<ServiceState>,
+    RoutePath(id): RoutePath<Uuid>,
+    Json(update): Json<VoiceUpdateRequest>,
+) -> Result<Json<VoiceProfile>, (StatusCode, String)> {
+    let new_name = match update.name.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 80 {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "voice name must contain 1 to 80 characters".into(),
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+    let new_transcript = match update.reference_text.as_deref() {
+        Some(raw) => Some(validate_reference_text(Some(raw))?.ok_or((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "enter the exact words spoken in the reference recording".into(),
+        ))?),
+        None => None,
+    };
+    if let Some(steps) = update.refinement_steps
+        && !(3..=8).contains(&steps)
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "PocketTTS refinement steps must be between 3 and 8".into(),
+        ));
+    }
+    if let Some(tuning) = update.generation_tuning {
+        voice_discovery::sampling(tuning)
+            .validate()
+            .map_err(unprocessable)?;
+    }
+
+    let (model_id, reference_kind) = {
+        let inner = state.inner.read().await;
+        let voice = inner
+            .voices
+            .iter()
+            .find(|voice| voice.id == id)
+            .ok_or((StatusCode::NOT_FOUND, "voice profile not found".into()))?;
+        (voice.model_id.clone(), voice.reference_kind)
+    };
+    if (new_transcript.is_some() || update.refinement_steps.is_some())
+        && reference_kind != sayit_protocol::VoiceReferenceKind::Audio
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "A Phonon voice file does not support reference transcripts or PocketTTS refinement"
+                .into(),
+        ));
+    }
+    if update.generation_tuning.is_some() {
+        let config =
+            EngineConfig::from_path(&state.models.config_path(&model_id)).map_err(unprocessable)?;
+        if !config.is_qwen() {
+            return Err((
+                StatusCode::CONFLICT,
+                "Generation tuning is available only for Qwen voices".into(),
+            ));
+        }
+    }
+
+    let updated = {
+        let mut inner = state.inner.write().await;
+        let voice = inner
+            .voices
+            .iter_mut()
+            .find(|voice| voice.id == id)
+            .ok_or((StatusCode::NOT_FOUND, "voice profile not found".into()))?;
+        if let Some(name) = new_name {
+            voice.name = name;
+        }
+        if let Some(transcript) = new_transcript {
+            voice.reference_text = Some(transcript);
+        }
+        if let Some(steps) = update.refinement_steps {
+            voice.refinement_steps = steps;
+        }
+        if let Some(tuning) = update.generation_tuning {
+            voice.generation_tuning = Some(tuning);
+        }
+        voice.clone()
+    };
+    if update.refinement_steps.is_some()
+        && let Ok(mut resident) = state.resident_engine.try_lock()
+    {
+        *resident = None;
+    }
+    state.persist().await.map_err(internal_error)?;
+    state.emit("voices");
+    Ok(Json(updated))
 }
 
 async fn select_default_voice(
@@ -2189,6 +2711,29 @@ async fn stop(State(state): State<ServiceState>) -> Result<StatusCode, (StatusCo
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn clear_playback(
+    State(state): State<ServiceState>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    voice_discovery::cancel_active(&state);
+    let active = state.player.snapshot().job_id;
+    state.player.stop().map_err(internal_error)?;
+    if let Some(job) = state.inner.write().await.jobs.iter_mut().find(|job| {
+        (Some(job.id) == active || job.state == JobState::Synthesizing)
+            && matches!(
+                job.state,
+                JobState::Synthesizing | JobState::Playing | JobState::Paused
+            )
+    }) {
+        job.state = JobState::Cancelled;
+        state.synthesis_cancelled.store(true, Ordering::Relaxed);
+    }
+    state.persist().await.map_err(internal_error)?;
+    state.notify.notify_one();
+    state.emit("jobs");
+    state.emit("playback");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn seek(
     State(state): State<ServiceState>,
     Json(request): Json<sayit_protocol::SecondsRequest>,
@@ -2200,6 +2745,21 @@ async fn seek(
         ));
     }
     state.player.seek(request.seconds).map_err(internal_error)?;
+    state.emit("playback");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn skip_playback(
+    State(state): State<ServiceState>,
+    Json(request): Json<sayit_protocol::SecondsRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if !request.seconds.is_finite() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "seconds must be finite".into(),
+        ));
+    }
+    state.player.skip(request.seconds).map_err(internal_error)?;
     state.emit("playback");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2594,9 +3154,111 @@ async fn unload_model(
     {
         *resident = None;
         drop(resident);
+        state.diagnostics.record(
+            DiagnosticSeverity::Info,
+            DiagnosticCategory::Model,
+            "model.unloaded",
+            "Unloaded resident speech model on request",
+            None,
+            Some(id),
+            None,
+        );
         state.emit("models");
+        state.emit("diagnostics");
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_tokens(State(state): State<ServiceState>) -> Json<Vec<ApiTokenSummary>> {
+    Json(state.token_store.list())
+}
+
+async fn create_token(
+    State(state): State<ServiceState>,
+    Json(request): Json<ApiTokenCreateRequest>,
+) -> Result<(StatusCode, Json<ApiTokenCreated>), (StatusCode, String)> {
+    let created = state.token_store.create(request)?;
+    state.diagnostics.record(
+        DiagnosticSeverity::Info,
+        DiagnosticCategory::Api,
+        "api.token_created",
+        "Created named API access token",
+        None,
+        None,
+        None,
+    );
+    state.emit("tokens");
+    state.emit("diagnostics");
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn revoke_token(
+    State(state): State<ServiceState>,
+    RoutePath(id): RoutePath<Uuid>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if !state.token_store.revoke(id)? {
+        return Err((StatusCode::NOT_FOUND, "API token not found".into()));
+    }
+    state.diagnostics.record(
+        DiagnosticSeverity::Info,
+        DiagnosticCategory::Api,
+        "api.token_revoked",
+        "Revoked named API access token",
+        None,
+        None,
+        None,
+    );
+    state.emit("tokens");
+    state.emit("diagnostics");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_diagnostics(State(state): State<ServiceState>) -> Json<DiagnosticsSnapshot> {
+    let active_model_id = state.inner.read().await.settings.active_model_id.clone();
+    let device = state.last_inference_device.lock().unwrap().clone();
+    Json(state.diagnostics.snapshot(active_model_id, device))
+}
+
+async fn clear_diagnostics(State(state): State<ServiceState>) -> StatusCode {
+    state.diagnostics.clear();
+    state.emit("diagnostics");
+    StatusCode::NO_CONTENT
+}
+
+async fn export_diagnostics(
+    State(state): State<ServiceState>,
+) -> Result<Response, (StatusCode, String)> {
+    let (settings, models) = {
+        let inner = state.inner.read().await;
+        let settings = inner.settings.clone();
+        let mut models = state
+            .models
+            .descriptors(inner.settings.active_model_id.as_deref(), &inner.benchmarks);
+        if let Ok(resident) = state.resident_engine.try_lock() {
+            for model in &mut models {
+                if let Some(slot) = resident.as_ref()
+                    && slot.config_path == state.models.config_path(&model.id)
+                {
+                    model.resident = true;
+                }
+            }
+        }
+        (settings, models)
+    };
+    let device = state.last_inference_device.lock().unwrap().clone();
+    let bundle = state
+        .diagnostics
+        .export_bundle(&settings, &models, device);
+    let payload = serde_json::to_vec_pretty(&bundle).map_err(|err| internal_error(err.into()))?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"sayit-diagnostics.json\"",
+        )
+        .body(Body::from(payload))
+        .map_err(|err| internal_error(err.into()))
 }
 
 async fn select_preset_voice(
@@ -2907,9 +3569,10 @@ async fn submit_job_with_offsets(
             "cleaned text exceeds SayIt's 200,000-character maximum".into(),
         ));
     }
-    if character_count > inner.settings.long_text_confirmation_characters
-        && !submission.confirmed_long_text
-    {
+    let awaiting_confirmation =
+        character_count > inner.settings.long_text_confirmation_characters
+            && !submission.confirmed_long_text;
+    if awaiting_confirmation && !submission.defer_long_text_confirmation {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
             format!(
@@ -2987,34 +3650,36 @@ async fn submit_job_with_offsets(
         }
     }
     // Validate the complete request before replacement/interrupt side effects.
-    if submission.queue_policy == QueuePolicy::Interrupt {
-        let running = |job: &SpeechJob| {
-            matches!(
-                job.state,
-                JobState::Synthesizing | JobState::Playing | JobState::Paused
-            )
-        };
-        if state.player.snapshot().job_id.is_some() || inner.jobs.iter().any(running) {
-            state.synthesis_cancelled.store(true, Ordering::Relaxed);
-            state.player.stop().map_err(internal_error)?;
+    if !awaiting_confirmation {
+        if submission.queue_policy == QueuePolicy::Interrupt {
+            let running = |job: &SpeechJob| {
+                matches!(
+                    job.state,
+                    JobState::Synthesizing | JobState::Playing | JobState::Paused
+                )
+            };
+            if state.player.snapshot().job_id.is_some() || inner.jobs.iter().any(running) {
+                state.synthesis_cancelled.store(true, Ordering::Relaxed);
+                state.player.stop().map_err(internal_error)?;
+            }
+            for job in inner.jobs.iter_mut().filter(|job| running(job)) {
+                job.state = JobState::Cancelled;
+            }
         }
-        for job in inner.jobs.iter_mut().filter(|job| running(job)) {
-            job.state = JobState::Cancelled;
+        if matches!(
+            submission.queue_policy,
+            QueuePolicy::Replace | QueuePolicy::Interrupt
+        ) {
+            for queued in inner
+                .jobs
+                .iter_mut()
+                .filter(|job| job.state == JobState::Queued)
+            {
+                queued.state = JobState::Cancelled;
+            }
         }
+        voice_discovery::cancel_active(&state);
     }
-    if matches!(
-        submission.queue_policy,
-        QueuePolicy::Replace | QueuePolicy::Interrupt
-    ) {
-        for queued in inner
-            .jobs
-            .iter_mut()
-            .filter(|job| job.state == JobState::Queued)
-        {
-            queued.state = JobState::Cancelled;
-        }
-    }
-    voice_discovery::cancel_active(&state);
     let job = SpeechJob {
         preset_voice_id,
         voice_mode,
@@ -3023,7 +3688,11 @@ async fn submit_job_with_offsets(
         id: Uuid::new_v4(),
         text,
         source: submission.source,
-        state: JobState::Queued,
+        state: if awaiting_confirmation {
+            JobState::AwaitingConfirmation
+        } else {
+            JobState::Queued
+        },
         created_at: chrono::Utc::now(),
         error: None,
         voice_profile_id,
@@ -3040,7 +3709,9 @@ async fn submit_job_with_offsets(
     inner.jobs.push_back(job.clone());
     drop(inner);
     state.persist().await.map_err(internal_error)?;
-    state.notify.notify_one();
+    if !awaiting_confirmation {
+        state.notify.notify_one();
+    }
     state.emit("jobs");
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
@@ -3310,18 +3981,32 @@ mod tests {
             "/events",
             "/state",
             "/jobs",
+            "/jobs/{id}",
+            "/jobs/{id}/confirm",
+            "/playback/clear",
+            "/playback/skip",
+            "/playback/rate",
             "/playback/{action}",
             "/models",
             "/models/imports/local",
             "/models/imports/huggingface",
             "/voices",
+            "/voices/{id}",
             "/history",
+            "/history/{id}",
+            "/history/{id}/audio",
             "/settings",
+            "/tokens",
+            "/tokens/{id}",
+            "/diagnostics",
+            "/diagnostics/export",
         ] {
             assert!(paths.contains_key(path), "OpenAPI is missing {path}");
         }
         assert!(document["components"]["securitySchemes"]["readToken"].is_object());
         assert!(document["components"]["securitySchemes"]["controlToken"].is_object());
+        assert!(document["components"]["securitySchemes"]["scopedToken"].is_object());
+        assert!(document["components"]["parameters"]["IdempotencyKey"].is_object());
     }
 
     #[test]
@@ -3973,7 +4658,7 @@ for line in sys.stdin:
             reopened.inner.read().await.settings.active_voice_profile_id,
             Some(voice.id)
         );
-        let Json(profiles) = voices(State(reopened)).await;
+        let Json(profiles) = voices(State(reopened), Query(VoicesQuery::default())).await;
         assert_eq!(profiles[0].id, voice.id);
         assert_eq!(profiles[0].reference_text, voice.reference_text);
     }
@@ -5537,5 +6222,837 @@ for line in sys.stdin:
         assert_eq!(inner.history.len(), 1);
         let audio_path = PathBuf::from(inner.history[0].audio_path.as_deref().unwrap());
         assert!(audio_path.is_file());
+        let diag = state
+            .diagnostics
+            .snapshot(inner.settings.active_model_id.clone(), None);
+        let timings = diag
+            .last_synthesis_timings
+            .as_ref()
+            .expect("silent synthesis records timing metrics");
+        assert!(timings.total_ms >= 0.0);
+        assert!(timings.first_audio_ms.is_some());
+        assert!(timings.audio_duration_seconds.unwrap() > 0.0);
+        assert!(timings.realtime_factor.is_some());
+        let serialized_diag = serde_json::to_string(&diag).unwrap();
+        assert!(!serialized_diag.contains("Generate without playing."));
+    }
+
+    #[tokio::test]
+    async fn http_api_parity_endpoints_confirm_clear_skip_history_voices_and_patch() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        let state = ServiceState::default();
+        let app = router(state.clone());
+        let auth = format!("Bearer {}", state.api_token);
+
+        // 1. Health reports version, protocol version, and HTTP API settings publicly
+        let health_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_res.status(), StatusCode::OK);
+        let health: Health =
+            serde_json::from_slice(&to_bytes(health_res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(health.status, "ok");
+        assert_eq!(health.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(health.service_version, env!("CARGO_PKG_VERSION"));
+        assert!(health.http_api_enabled);
+        assert_eq!(health.http_api_port, sayit_protocol::DEFAULT_HTTP_API_PORT);
+
+        // 2. Deferred long-text confirmation flow: POST /v1/jobs -> AwaitingConfirmation -> POST /v1/jobs/{id}/confirm
+        state
+            .inner
+            .write()
+            .await
+            .settings
+            .long_text_confirmation_characters = 500;
+        let submit_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/jobs")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&SpeechSubmission {
+                            text: "a".repeat(600),
+                            defer_long_text_confirmation: true,
+                            confirmed_long_text: false,
+                            ..Default::default()
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(submit_res.status(), StatusCode::ACCEPTED);
+        let pending_job: SpeechJob =
+            serde_json::from_slice(&to_bytes(submit_res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(pending_job.state, JobState::AwaitingConfirmation);
+
+        let confirm_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/jobs/{}/confirm", pending_job.id))
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(confirm_res.status(), StatusCode::OK);
+        let confirmed_job: SpeechJob =
+            serde_json::from_slice(&to_bytes(confirm_res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(confirmed_job.state, JobState::Queued);
+
+        // Confirming an already-queued job is idempotent; cancelling then confirming returns 409
+        let cancel_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/jobs/{}", pending_job.id))
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_res.status(), StatusCode::NO_CONTENT);
+        let reconfirm_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/jobs/{}/confirm", pending_job.id))
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reconfirm_res.status(), StatusCode::CONFLICT);
+
+        // 3. Playback clear, skip, and PATCH /v1/playback/rate
+        let active_id = Uuid::new_v4();
+        let queued_id = Uuid::new_v4();
+        {
+            let mut inner = state.inner.write().await;
+            inner.jobs.clear();
+            for (id, job_state) in [
+                (active_id, JobState::Synthesizing),
+                (queued_id, JobState::Queued),
+            ] {
+                inner.jobs.push_back(SpeechJob {
+                    preset_voice_id: None,
+                    voice_mode: Default::default(),
+                    model_id: None,
+                    language: None,
+                    id,
+                    text: "sample".into(),
+                    source: SpeechSource::Api,
+                    state: job_state,
+                    created_at: chrono::Utc::now(),
+                    error: None,
+                    voice_profile_id: None,
+                    speaking_pace: None,
+                    list_item_start_offsets: Vec::new(),
+                    paragraph_break_start_offsets: Vec::new(),
+                    playback_rate: None,
+                    playback_enabled: true,
+                });
+            }
+        }
+        let clear_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/playback/clear")
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_res.status(), StatusCode::NO_CONTENT);
+        {
+            let inner = state.inner.read().await;
+            assert_eq!(inner.jobs[0].state, JobState::Cancelled);
+            assert_eq!(inner.jobs[1].state, JobState::Queued);
+        }
+
+        let skip_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/playback/skip")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"seconds":-15.0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(skip_res.status(), StatusCode::NO_CONTENT);
+
+        let patch_rate_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/v1/playback/rate")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"rate":1.75}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_rate_res.status(), StatusCode::NO_CONTENT);
+        assert_eq!(state.inner.read().await.settings.playback_rate, 1.75);
+
+        // 4. GET /v1/history/{id} and DELETE /v1/history (preserving pinned items)
+        let pinned_id = Uuid::new_v4();
+        let unpinned_id = Uuid::new_v4();
+        let pinned_audio = state.audio_dir.join(format!("{pinned_id}.wav"));
+        let unpinned_audio = state.audio_dir.join(format!("{unpinned_id}.wav"));
+        fs::write(&pinned_audio, b"RIFFpinned").unwrap();
+        fs::write(&unpinned_audio, b"RIFFunpinned").unwrap();
+        {
+            let mut inner = state.inner.write().await;
+            for (id, pinned, path) in [
+                (pinned_id, true, pinned_audio.clone()),
+                (unpinned_id, false, unpinned_audio.clone()),
+            ] {
+                inner.history.push(HistoryItem {
+                    job: SpeechJob {
+                        preset_voice_id: None,
+                        voice_mode: Default::default(),
+                        model_id: None,
+                        language: None,
+                        id,
+                        text: format!("entry {id}"),
+                        source: SpeechSource::Api,
+                        state: JobState::Completed,
+                        created_at: chrono::Utc::now(),
+                        error: None,
+                        voice_profile_id: None,
+                        speaking_pace: None,
+                        list_item_start_offsets: Vec::new(),
+                        paragraph_break_start_offsets: Vec::new(),
+                        playback_rate: None,
+                        playback_enabled: true,
+                    },
+                    audio_path: Some(path.display().to_string()),
+                    duration_seconds: Some(1.0),
+                    pinned,
+                    spoken_chunks: Vec::new(),
+                });
+            }
+        }
+        let detail_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/history/{pinned_id}"))
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail_res.status(), StatusCode::OK);
+        let detail: HistoryItem =
+            serde_json::from_slice(&to_bytes(detail_res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(detail.job.id, pinned_id);
+        assert!(detail.pinned);
+
+        let clear_hist_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/history")
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_hist_res.status(), StatusCode::OK);
+        let cleared: ClearHistoryResponse =
+            serde_json::from_slice(&to_bytes(clear_hist_res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(cleared.deleted, 1);
+        assert_eq!(cleared.preserved_pinned, 1);
+        assert!(pinned_audio.is_file());
+        assert!(!unpinned_audio.exists());
+
+        // 5. GET /v1/voices/{id}, GET /v1/voices?model_id=..., PATCH /v1/voices/{id}
+        let voice_a = Uuid::new_v4();
+        let voice_b = Uuid::new_v4();
+        {
+            let mut inner = state.inner.write().await;
+            inner.voices.push(VoiceProfile {
+                generated: false,
+                language: None,
+                generation_tuning: None,
+                reference_kind: sayit_protocol::VoiceReferenceKind::Audio,
+                id: voice_a,
+                name: "Alpha".into(),
+                model_id: "pocket-tts-int8".into(),
+                reference_audio_path: "a.wav".into(),
+                reference_text: None,
+                reference_duration_seconds: 5.0,
+                created_at: chrono::Utc::now(),
+                quality: VoiceQuality::default(),
+                refinement_steps: 5,
+            });
+            inner.voices.push(VoiceProfile {
+                generated: false,
+                language: None,
+                generation_tuning: None,
+                reference_kind: sayit_protocol::VoiceReferenceKind::Audio,
+                id: voice_b,
+                name: "Beta".into(),
+                model_id: "qwen3-tts-06b-base".into(),
+                reference_audio_path: "b.wav".into(),
+                reference_text: Some("Original".into()),
+                reference_duration_seconds: 6.0,
+                created_at: chrono::Utc::now(),
+                quality: VoiceQuality::default(),
+                refinement_steps: 5,
+            });
+        }
+        let filtered_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/voices?model_id=pocket-tts-int8")
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered_res.status(), StatusCode::OK);
+        let filtered: Vec<VoiceProfile> =
+            serde_json::from_slice(&to_bytes(filtered_res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, voice_a);
+
+        let patch_voice_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/v1/voices/{voice_a}"))
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"name":"Alpha Renamed","reference_text":"Updated transcript.","refinement_steps":7}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_voice_res.status(), StatusCode::OK);
+        let updated_voice: VoiceProfile =
+            serde_json::from_slice(&to_bytes(patch_voice_res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(updated_voice.name, "Alpha Renamed");
+        assert_eq!(
+            updated_voice.reference_text.as_deref(),
+            Some("Updated transcript.")
+        );
+        assert_eq!(updated_voice.refinement_steps, 7);
+
+        let get_voice_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/voices/{voice_a}"))
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_voice_res.status(), StatusCode::OK);
+
+        // 6. PATCH /v1/settings validates http_api_port and updates http_api_enabled
+        let bad_port = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/v1/settings")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"http_api_port":80}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_port.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let ok_settings = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/v1/settings")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"http_api_port":55401,"http_api_enabled":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_settings.status(), StatusCode::OK);
+        let updated_settings: ServiceSettings =
+            serde_json::from_slice(&to_bytes(ok_settings.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(updated_settings.http_api_port, 55401);
+        assert!(!updated_settings.http_api_enabled);
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_replays_identical_requests_and_rejects_mismatches() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        let state = ServiceState::default();
+        let app = router(state.clone());
+        let auth = format!("Bearer {}", state.api_token);
+
+        // Unauthenticated request with Idempotency-Key must return 401 and NOT populate cache
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/jobs")
+                    .header("Idempotency-Key", "job-key-1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"text":"Hello once"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // First authenticated request creates job
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/jobs")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header("Idempotency-Key", "job-key-1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"text":"Hello once","queue_policy":"append"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        assert!(first.headers().get("idempotency-replayed").is_none());
+        let first_job: SpeechJob =
+            serde_json::from_slice(&to_bytes(first.into_body(), 16_384).await.unwrap()).unwrap();
+
+        // Identical retry replays exact response without queuing a second job
+        let second = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/jobs")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header("Idempotency-Key", "job-key-1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"text":"Hello once","queue_policy":"append"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            second
+                .headers()
+                .get("idempotency-replayed")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        let second_job: SpeechJob =
+            serde_json::from_slice(&to_bytes(second.into_body(), 16_384).await.unwrap()).unwrap();
+        assert_eq!(first_job.id, second_job.id);
+        assert_eq!(state.inner.read().await.jobs.len(), 1);
+
+        // Same key with different payload returns 409 Conflict
+        let conflict = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/jobs")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header("Idempotency-Key", "job-key-1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"text":"Different text"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+        // Invalid whitespace key returns 400 Bad Request
+        let bad_key = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/jobs")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header("Idempotency-Key", "bad key with spaces")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"text":"Hello"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_key.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn scoped_api_tokens_store_only_digests_enforce_scopes_and_revoke() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        let state = ServiceState::default();
+        let app = router(state.clone());
+        let admin_auth = format!("Bearer {}", state.api_token);
+        let read_auth = format!("Bearer {}", state.api_read_token);
+
+        // Internal read token cannot access /v1/tokens
+        let read_tokens_denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/tokens")
+                    .header(header::AUTHORIZATION, &read_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_tokens_denied.status(), StatusCode::UNAUTHORIZED);
+
+        // Create ReadOnly token
+        let create_ro = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tokens")
+                    .header(header::AUTHORIZATION, &admin_auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"name":"Status Monitor","preset":"read_only"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_ro.status(), StatusCode::CREATED);
+        let ro: ApiTokenCreated =
+            serde_json::from_slice(&to_bytes(create_ro.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert!(ro.secret.starts_with(&ro.token.prefix));
+
+        // Verify plaintext secret is NEVER persisted on disk
+        let disk_store = fs::read_to_string(state.data_dir.join("api-tokens.json")).unwrap();
+        assert!(!disk_store.contains(&ro.secret));
+        assert!(disk_store.contains(&ro.token.prefix));
+
+        // ReadOnly token can read state and diagnostics, but cannot speak or edit settings
+        let ro_auth = format!("Bearer {}", ro.secret);
+        let state_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/state")
+                    .header(header::AUTHORIZATION, &ro_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(state_ok.status(), StatusCode::OK);
+
+        let speak_forbidden = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/jobs")
+                    .header(header::AUTHORIZATION, &ro_auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"text":"Denied"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(speak_forbidden.status(), StatusCode::FORBIDDEN);
+
+        // Create SpeechControl token
+        let create_sc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tokens")
+                    .header(header::AUTHORIZATION, &admin_auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"name":"Editor Script","preset":"speech_control"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_sc.status(), StatusCode::CREATED);
+        let sc: ApiTokenCreated =
+            serde_json::from_slice(&to_bytes(create_sc.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        let sc_auth = format!("Bearer {}", sc.secret);
+
+        let speak_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/jobs")
+                    .header(header::AUTHORIZATION, &sc_auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"text":"Allowed speech"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(speak_ok.status(), StatusCode::ACCEPTED);
+
+        let settings_forbidden = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/v1/settings")
+                    .header(header::AUTHORIZATION, &sc_auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"volume":0.5}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(settings_forbidden.status(), StatusCode::FORBIDDEN);
+
+        // Disabling http_api_enabled blocks named tokens with 403 while internal admin still works
+        state.inner.write().await.settings.http_api_enabled = false;
+        let disabled_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/state")
+                    .header(header::AUTHORIZATION, &ro_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled_res.status(), StatusCode::FORBIDDEN);
+        let admin_still_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/tokens")
+                    .header(header::AUTHORIZATION, &admin_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_still_ok.status(), StatusCode::OK);
+        state.inner.write().await.settings.http_api_enabled = true;
+
+        // Revoke token and verify immediate rejection
+        let revoke_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/tokens/{}", ro.token.id))
+                    .header(header::AUTHORIZATION, &admin_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke_res.status(), StatusCode::NO_CONTENT);
+
+        let revoked_rejected = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/state")
+                    .header(header::AUTHORIZATION, &ro_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked_rejected.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_endpoints_record_export_privacy_safely_and_clear() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        let state = ServiceState::default();
+        let app = router(state.clone());
+        let auth = format!("Bearer {}", state.api_token);
+
+        // Create a secret token and submit sensitive text so we can verify neither leaks in export
+        let secret_phrase = "CONFIDENTIAL_MEDICAL_RECORD_998877";
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/jobs")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(r#"{{"text":"{secret_phrase}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let created_tok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tokens")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"Private Bot","preset":"read_only"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let tok: ApiTokenCreated =
+            serde_json::from_slice(&to_bytes(created_tok.into_body(), 16_384).await.unwrap())
+                .unwrap();
+
+        let diag_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/diagnostics")
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diag_res.status(), StatusCode::OK);
+        let diag: DiagnosticsSnapshot =
+            serde_json::from_slice(&to_bytes(diag_res.into_body(), 65_536).await.unwrap()).unwrap();
+        assert!(diag.event_count >= 2);
+        assert!(diag.events.iter().any(|e| e.code == "service.started"));
+        assert!(diag.events.iter().any(|e| e.code == "api.token_created"));
+
+        let export_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/diagnostics/export")
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(export_res.status(), StatusCode::OK);
+        assert!(
+            export_res
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("sayit-diagnostics.json"))
+        );
+        let export_text =
+            String::from_utf8(to_bytes(export_res.into_body(), 262_144).await.unwrap().to_vec())
+                .unwrap();
+        let bundle: sayit_protocol::DiagnosticExportBundle =
+            serde_json::from_str(&export_text).unwrap();
+        assert_eq!(bundle.schema_version, 1);
+        assert!(!export_text.contains(secret_phrase));
+        assert!(!export_text.contains(&tok.secret));
+        assert!(!export_text.contains(state.api_token.as_str()));
+        assert!(!export_text.contains(&state.data_dir.display().to_string()));
+
+        // Clear diagnostics
+        let clear_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/diagnostics")
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_res.status(), StatusCode::NO_CONTENT);
+
+        let after_clear = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/diagnostics")
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cleared_diag: DiagnosticsSnapshot =
+            serde_json::from_slice(&to_bytes(after_clear.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(cleared_diag.event_count, 0);
+        assert!(cleared_diag.last_synthesis_timings.is_none());
     }
 }

@@ -98,7 +98,7 @@
       </form>
       <div id="voice-list" class="card-list compact"></div>
     </section>
-    <section class="view" id="history-view"><div class="section-intro"><h2>What you heard.</h2><p>Your local listening history, ready to revisit.</p></div><label class="search-field">Search history<input id="history-search" type="search" placeholder="Find spoken text"></label><div id="history-list" class="card-list compact"></div></section>
+    <section class="view" id="history-view"><div class="section-intro"><h2>What you heard.</h2><p>Your local listening history, ready to revisit.</p></div><div class="history-toolbar"><label class="search-field">Search history<input id="history-search" type="search" placeholder="Find spoken text"></label><button id="clear-history" type="button" class="action secondary danger">Clear unpinned</button></div><div id="history-list" class="card-list compact"></div></section>
     <section class="view" id="settings-view">
       <div class="section-intro"><h2>Make it yours.</h2><p>Speech behavior, storage, and shortcuts.</p></div>
       <div class="settings-dashboard">
@@ -151,6 +151,37 @@
           </fieldset>
           <button type="submit" class="action">Save speech &amp; storage</button>
         </form>
+        <section id="service-card" class="studio-card service-settings-card">
+          <div class="card-heading"><span>05</span><div><h3>Local Service &amp; API</h3><p>Background speech service, local automation endpoint, and scoped API access tokens.</p></div></div>
+          <div class="service-status-bar">
+            <div class="service-meta">
+              <strong id="service-status-label">Checking service…</strong>
+              <small id="service-version-label"></small>
+            </div>
+            <div class="card-actions">
+              <button id="restart-service" type="button" class="action secondary">Restart service</button>
+            </div>
+          </div>
+          <div class="service-url-row">
+            <label>Base URL<input id="service-base-url" type="text" readonly value="http://127.0.0.1:55391/v1"></label>
+            <button id="copy-service-url" type="button" class="action secondary">Copy URL</button>
+          </div>
+          <form id="service-api-form" class="service-api-form">
+            <label class="consent"><input name="http_api_enabled" type="checkbox" checked><span>Enable local automation HTTP API for named tokens</span></label>
+            <label>HTTP API port<span class="input-with-unit"><input name="http_api_port" type="number" min="1024" max="65535" step="1" value="55391" required><span>localhost</span></span><small id="service-port-note">Restart the service after changing the port.</small></label>
+            <button type="submit" class="action">Save service API settings</button>
+          </form>
+          <div id="api-tokens-section" class="tokens-section">
+            <div class="tokens-header">
+              <div>
+                <h4>API access tokens</h4>
+                <p>Create scoped tokens for local scripts and tools. Only a one-way digest and prefix are stored on disk.</p>
+              </div>
+              <button id="create-token-button" type="button" class="action">Create token</button>
+            </div>
+            <div id="token-list" class="token-list"></div>
+          </div>
+        </section>
         <article id="diagnostics" class="diagnostics"></article>
       </div>
     </section>
@@ -170,6 +201,40 @@
     <div class="discovery-controls"><label>Temperature<input name="temperature" type="number" min="0.2" max="1.2" step="0.05" required></label><label>Top P<input name="top_p" type="number" min="0.5" max="1" step="0.05" required></label><label>Top K<input name="top_k" type="number" min="0" max="100" step="1" required></label><label>Repetition<input name="repetition_penalty" type="number" min="0.9" max="1.5" step="0.05" required></label></div>
     <div class="card-actions"><button type="submit" class="action">Save settings</button><button type="button" id="cancel-voice-generation" class="action secondary">Cancel</button></div>
   </form></dialog>
+  <dialog id="token-create-dialog">
+    <form id="token-create-form" class="studio-card settings-form">
+      <h2>Create API access token</h2>
+      <p>Choose a scope preset or select individual permissions for a local script or app.</p>
+      <label>Token name<input name="name" type="text" required maxlength="80" placeholder="Editor narration script"></label>
+      <label>Scope preset<select name="preset">
+        <option value="read_only">Read Only · inspect status, models, history, and diagnostics</option>
+        <option value="speech_control" selected>Speech Control · read state, queue speech, and control playback</option>
+        <option value="full_access">Full Access · every local service capability</option>
+        <option value="custom">Custom · choose individual scopes below</option>
+      </select></label>
+      <fieldset class="settings-fieldset token-scopes-grid">
+        <legend>Scopes</legend>
+        <label class="consent"><input type="checkbox" name="scope" value="read_state"><span>Read state, models, voices &amp; history</span></label>
+        <label class="consent"><input type="checkbox" name="scope" value="speak"><span>Queue, confirm &amp; cancel speech jobs</span></label>
+        <label class="consent"><input type="checkbox" name="scope" value="playback_control"><span>Control playback &amp; replay history</span></label>
+        <label class="consent"><input type="checkbox" name="scope" value="history_write"><span>Pin, regenerate &amp; delete history</span></label>
+        <label class="consent"><input type="checkbox" name="scope" value="voices_write"><span>Create, edit &amp; delete voice profiles</span></label>
+        <label class="consent"><input type="checkbox" name="scope" value="models_write"><span>Install, select &amp; manage models</span></label>
+        <label class="consent"><input type="checkbox" name="scope" value="settings_write"><span>Update service settings</span></label>
+        <label class="consent"><input type="checkbox" name="scope" value="diagnostics_read"><span>Read, export &amp; clear diagnostics</span></label>
+        <label class="consent"><input type="checkbox" name="scope" value="tokens_admin"><span>Manage API access tokens</span></label>
+      </fieldset>
+      <div class="card-actions"><button type="submit" class="action">Create token</button><button id="cancel-token-create" type="button" class="action secondary">Cancel</button></div>
+    </form>
+  </dialog>
+  <dialog id="token-secret-dialog">
+    <div class="studio-card">
+      <h2>Copy your API token now</h2>
+      <p>This secret is displayed only once. sayIt stores only a one-way SHA-256 digest and prefix on disk.</p>
+      <label>Bearer token secret<input id="created-token-secret" type="text" readonly></label>
+      <div class="card-actions"><button id="copy-created-token" type="button" class="action">Copy secret</button><button id="close-token-secret" type="button" class="action secondary">Done</button></div>
+    </div>
+  </dialog>
   <dialog id="onboarding"><form method="dialog"><p class="eyebrow">WELCOME</p><h2>Your computer can speak for itself.</h2><ol><li>Choose and download a model. Piper is the quick preset; PocketTTS enables local voice cloning.</li><li>Select text in another app and press <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>S</kbd>.</li><li>Use <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>V</kbd> only when you intentionally want to read the clipboard.</li></ol><p>Everything is processed locally. Voice cloning requires permission from the recorded speaker.</p><button class="action" value="ready">Get started</button></form></dialog>
   <script src="reader-timing.js"></script>
   <script src="voice-discovery-ui.js"></script>

@@ -5,8 +5,8 @@ use sayit_core::{
     BenchmarkRunner, EngineConfig, InferenceRuntime, ManagedEngine, SynthesisRequest, TtsEngine,
 };
 use sayit_protocol::{
-    JobState, QueuePolicy, SpeechJob, SpeechSource, SpeechSubmission, VoiceProfile,
-    VoiceSynthesisMode,
+    HistoryItem, JobState, ModelDescriptor, QueuePolicy, ServiceSnapshot, SpeechJob, SpeechSource,
+    SpeechSubmission, VoiceProfile, VoiceSynthesisMode,
 };
 use std::{
     fs::OpenOptions,
@@ -20,14 +20,18 @@ use std::{
 };
 use uuid::Uuid;
 
+mod format;
+mod service_control;
+
 static API_TOKEN: OnceLock<String> = OnceLock::new();
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Parser)]
 #[command(version, about = "Private, local text-to-speech for Linux and Windows")]
 struct Cli {
-    #[arg(long, global = true, default_value = "http://127.0.0.1:55391/v1")]
-    service_url: String,
+    /// Override the local speech service URL (defaults to SAYIT_SERVICE_URL, configured port, or http://127.0.0.1:55391/v1).
+    #[arg(long, global = true)]
+    service_url: Option<String>,
     /// Override the per-user service token (normally discovered automatically).
     #[arg(long, global = true)]
     token: Option<String>,
@@ -83,22 +87,50 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Manage the per-user background speech service.
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
     /// Show service and playback state.
-    Status,
+    Status {
+        /// Write machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// List current and recent jobs.
-    Jobs,
+    Jobs {
+        /// Write machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// List, install, select, cancel, or remove models.
     Models {
+        /// Write machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
         #[command(subcommand)]
         action: Option<ModelAction>,
     },
-    /// List or manage locally imported voice profiles.
+    /// List or manage built-in presets and locally imported voice profiles.
     Voices {
+        /// Filter voices to a specific model identifier.
+        #[arg(long)]
+        model: Option<String>,
+        /// Write machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
         #[command(subcommand)]
         action: Option<VoiceAction>,
     },
     /// List or manage persisted speech history.
     History {
+        /// Limit the number of history entries displayed.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Write machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
         #[command(subcommand)]
         action: Option<HistoryAction>,
     },
@@ -258,12 +290,42 @@ enum VoiceAction {
 }
 
 #[derive(Subcommand)]
+enum ServiceAction {
+    /// Start the per-user background service.
+    Start {
+        /// Write machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop the per-user background service.
+    Stop {
+        /// Write machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restart the per-user background service.
+    Restart {
+        /// Write machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check service status, running version, and protocol compatibility.
+    Status {
+        /// Write machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum HistoryAction {
     Replay { id: Uuid },
     Regenerate { id: Uuid },
     Pin { id: Uuid },
     Unpin { id: Uuid },
     Remove { id: Uuid },
+    /// Clear all unpinned history entries (preserving pinned items).
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -425,19 +487,38 @@ fn install_interrupt_handler() {
 
 fn main() -> Result<()> {
     let cli = Cli::parse_from(normalized_args());
-    if let Command::Skill {
-        action: SkillAction::Path,
-    } = cli.command
-    {
-        let exe = std::env::current_exe().context("cannot determine sayit executable path")?;
-        let cwd = std::env::current_dir().ok();
-        let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
-        let path = resolve_bundled_skill_path(&exe, appdir.as_deref(), cwd.as_deref())?;
-        println!("{}", path.display());
-        return Ok(());
+    match &cli.command {
+        Command::Skill {
+            action: SkillAction::Path,
+        } => {
+            let exe = std::env::current_exe().context("cannot determine sayit executable path")?;
+            let cwd = std::env::current_dir().ok();
+            let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
+            let path = resolve_bundled_skill_path(&exe, appdir.as_deref(), cwd.as_deref())?;
+            println!("{}", path.display());
+            return Ok(());
+        }
+        Command::Service { action } => {
+            return match action {
+                ServiceAction::Start { json } => {
+                    service_control::start(cli.service_url.as_deref(), *json)
+                }
+                ServiceAction::Stop { json } => {
+                    service_control::stop(cli.service_url.as_deref(), *json)
+                }
+                ServiceAction::Restart { json } => {
+                    service_control::restart(cli.service_url.as_deref(), *json)
+                }
+                ServiceAction::Status { json } => {
+                    service_control::status(cli.service_url.as_deref(), *json)
+                }
+            };
+        }
+        _ => {}
     }
     let _ = API_TOKEN.set(cli.token.map(Ok).unwrap_or_else(load_api_token)?);
-    let base = cli.service_url.trim_end_matches('/');
+    let resolved_base = service_control::resolve_service_url(cli.service_url.as_deref());
+    let base = resolved_base.as_str();
     match cli.command {
         Command::Speak {
             text,
@@ -506,6 +587,7 @@ fn main() -> Result<()> {
                     source: SpeechSource::Cli,
                     queue_policy: queue.into(),
                     confirmed_long_text: allow_long_text,
+                    defer_long_text_confirmation: false,
                     speaking_pace: pace,
                     playback_rate: rate,
                     playback_enabled: no_play.then_some(false),
@@ -533,10 +615,42 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&completed)?);
             }
         }
-        Command::Status => get_and_print(base, "state")?,
-        Command::Jobs => get_and_print(base, "jobs")?,
-        Command::Models { action: None } => get_and_print(base, "models")?,
+        Command::Service { .. } => unreachable!("handled before service token loading"),
+        Command::Status { json } => {
+            if let Some(health) = service_control::probe_health(base) {
+                service_control::check_protocol_compatibility(&health)?;
+            }
+            let value = get_json(base, "state")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                let snap: ServiceSnapshot = serde_json::from_value(value)
+                    .context("service returned invalid state snapshot")?;
+                println!("{}", format::format_status(&snap));
+            }
+        }
+        Command::Jobs { json } => {
+            let value = get_json(base, "jobs")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                let jobs: Vec<SpeechJob> = serde_json::from_value(value)
+                    .context("service returned invalid jobs list")?;
+                print!("{}", format::format_jobs_table(&jobs));
+            }
+        }
+        Command::Models { json, action: None } => {
+            let value = get_json(base, "models")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                let models: Vec<ModelDescriptor> = serde_json::from_value(value)
+                    .context("service returned invalid models catalog")?;
+                print!("{}", format::format_models_table(&models));
+            }
+        }
         Command::Models {
+            json: _,
             action:
                 Some(ModelAction::Backend {
                     id,
@@ -549,30 +663,39 @@ fn main() -> Result<()> {
             Some(serde_json::json!({"backend":backend,"precision":precision})),
         )?,
         Command::Models {
+            json: _,
             action: Some(ModelAction::Install { id }),
         } => post_and_print(base, &format!("models/{id}/install"), None)?,
         Command::Models {
+            json: _,
             action: Some(ModelAction::Update { id }),
         } => post_and_print(base, &format!("models/{id}/update"), None)?,
         Command::Models {
+            json: _,
             action: Some(ModelAction::Select { id }),
         } => post_and_print(base, &format!("models/{id}/select"), None)?,
         Command::Models {
+            json: _,
             action: Some(ModelAction::Voice { id, voice }),
         } => post_and_print(base, &format!("models/{id}/voices/{voice}/select"), None)?,
         Command::Models {
+            json: _,
             action: Some(ModelAction::Unload { id }),
         } => post_and_print(base, &format!("models/{id}/unload"), None)?,
         Command::Models {
+            json: _,
             action: Some(ModelAction::Cancel { id }),
         } => post_and_print(base, &format!("models/{id}/cancel"), None)?,
         Command::Models {
+            json: _,
             action: Some(ModelAction::Remove { id }),
         } => delete_and_print(base, &format!("models/{id}"))?,
         Command::Models {
+            json: _,
             action: Some(ModelAction::Benchmark { id }),
         } => post_and_print(base, &format!("models/{id}/benchmark"), None)?,
         Command::Models {
+            json: _,
             action:
                 Some(ModelAction::ImportLocal {
                     directory,
@@ -593,6 +716,7 @@ fn main() -> Result<()> {
             })),
         )?,
         Command::Models {
+            json: _,
             action:
                 Some(ModelAction::ImportHuggingFace {
                     repository,
@@ -616,8 +740,81 @@ fn main() -> Result<()> {
                 "untested_model_and_license_review_confirmed": acknowledged
             })),
         )?,
-        Command::Voices { action: None } => get_and_print(base, "voices")?,
         Command::Voices {
+            model,
+            json,
+            action: None,
+        } => {
+            let models: Vec<ModelDescriptor> = serde_json::from_value(get_json(base, "models")?)
+                .context("service returned invalid models list")?;
+            let settings = get_json(base, "settings").ok();
+            let active_profile_id = settings
+                .as_ref()
+                .and_then(|s| s.get("active_voice_profile_id"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok());
+            let target_model = if let Some(ref model_id) = model {
+                let found = models
+                    .iter()
+                    .find(|m| m.id == *model_id)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "unknown model \"{model_id}\"; run `sayit models` to list available models"
+                        )
+                    })?;
+                Some(found)
+            } else {
+                models.iter().find(|m| m.selected)
+            };
+            let voices_resource = match &model {
+                Some(model_id) => format!("voices?model_id={model_id}"),
+                None => "voices".into(),
+            };
+            let profiles: Vec<VoiceProfile> =
+                serde_json::from_value(get_json(base, &voices_resource)?)
+                    .context("service returned invalid voice profiles")?;
+            let presets = target_model
+                .map(|m| m.preset_voices.as_slice())
+                .unwrap_or(&[]);
+            let target_model_id = target_model.map(|m| m.id.as_str());
+            let selected_profile_for_model = match (target_model_id, settings.as_ref()) {
+                (Some(mid), Some(s)) => s
+                    .pointer(&format!("/voice_profile_by_model/{mid}"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|raw| Uuid::parse_str(raw).ok())
+                    .or_else(|| {
+                        if model.is_none() {
+                            active_profile_id
+                        } else {
+                            None
+                        }
+                    }),
+                _ => active_profile_id,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "model_id": target_model_id,
+                        "preset_voices": presets,
+                        "profiles": profiles,
+                    }))?
+                );
+            } else {
+                print!(
+                    "{}",
+                    format::format_voices_table(
+                        target_model_id,
+                        presets,
+                        &profiles,
+                        selected_profile_for_model,
+                    )
+                );
+            }
+        }
+        Command::Voices {
+            model: _,
+            json: _,
             action:
                 Some(VoiceAction::Clone {
                     name,
@@ -636,12 +833,18 @@ fn main() -> Result<()> {
             })),
         )?,
         Command::Voices {
+            model: _,
+            json: _,
             action: Some(VoiceAction::Select { id }),
         } => post_and_print(base, &format!("voices/{id}/select"), None)?,
         Command::Voices {
+            model: _,
+            json: _,
             action: Some(VoiceAction::Preview { id }),
         } => post_and_print(base, &format!("voices/{id}/preview"), None)?,
         Command::Voices {
+            model: _,
+            json: _,
             action: Some(VoiceAction::Rename { id, name }),
         } => post_and_print(
             base,
@@ -649,6 +852,8 @@ fn main() -> Result<()> {
             Some(serde_json::json!({"name": name})),
         )?,
         Command::Voices {
+            model: _,
+            json: _,
             action: Some(VoiceAction::Transcript { id, reference_text }),
         } => post_and_print(
             base,
@@ -656,6 +861,8 @@ fn main() -> Result<()> {
             Some(serde_json::json!({"reference_text": reference_text})),
         )?,
         Command::Voices {
+            model: _,
+            json: _,
             action:
                 Some(VoiceAction::Tune {
                     id,
@@ -667,16 +874,40 @@ fn main() -> Result<()> {
             Some(serde_json::json!({"refinement_steps": refinement_steps})),
         )?,
         Command::Voices {
+            model: _,
+            json: _,
             action: Some(VoiceAction::Remove { id }),
         } => delete_and_print(base, &format!("voices/{id}"))?,
-        Command::History { action: None } => get_and_print(base, "history")?,
         Command::History {
+            limit,
+            json,
+            action: None,
+        } => {
+            let mut items: Vec<HistoryItem> =
+                serde_json::from_value(get_json(base, "history")?)
+                    .context("service returned invalid history list")?;
+            if let Some(limit) = limit {
+                items.truncate(limit);
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else {
+                print!("{}", format::format_history_table(&items));
+            }
+        }
+        Command::History {
+            limit: _,
+            json: _,
             action: Some(HistoryAction::Replay { id }),
         } => post_and_print(base, &format!("history/{id}/replay"), None)?,
         Command::History {
+            limit: _,
+            json: _,
             action: Some(HistoryAction::Regenerate { id }),
         } => post_and_print(base, &format!("history/{id}/regenerate"), None)?,
         Command::History {
+            limit: _,
+            json: _,
             action: Some(HistoryAction::Pin { id }),
         } => post_and_print(
             base,
@@ -684,6 +915,8 @@ fn main() -> Result<()> {
             Some(serde_json::json!({"pinned": true})),
         )?,
         Command::History {
+            limit: _,
+            json: _,
             action: Some(HistoryAction::Unpin { id }),
         } => post_and_print(
             base,
@@ -691,29 +924,29 @@ fn main() -> Result<()> {
             Some(serde_json::json!({"pinned": false})),
         )?,
         Command::History {
+            limit: _,
+            json: _,
             action: Some(HistoryAction::Remove { id }),
         } => delete_and_print(base, &format!("history/{id}"))?,
+        Command::History {
+            limit: _,
+            json: _,
+            action: Some(HistoryAction::Clear),
+        } => delete_and_print(base, "history")?,
         Command::Pause => post_and_print(base, "playback/pause", None)?,
         Command::Resume => post_and_print(base, "playback/resume", None)?,
         Command::Stop => post_and_print(base, "playback/stop", None)?,
-        Command::Clear => post_and_print(base, "playback/stop", None)?,
+        Command::Clear => post_and_print(base, "playback/clear", None)?,
         Command::Seek { seconds } => post_and_print(
             base,
             "playback/seek",
             Some(serde_json::json!({ "seconds": seconds })),
         )?,
-        Command::Skip { seconds } => {
-            let state = get_json(base, "state")?;
-            let position = state
-                .pointer("/playback/position_seconds")
-                .and_then(serde_json::Value::as_f64)
-                .context("service state did not include a playback position")?;
-            post_and_print(
-                base,
-                "playback/seek",
-                Some(serde_json::json!({ "seconds": (position + seconds).max(0.0) })),
-            )?;
-        }
+        Command::Skip { seconds } => post_and_print(
+            base,
+            "playback/skip",
+            Some(serde_json::json!({ "seconds": seconds })),
+        )?,
         Command::Rate { rate } => post_and_print(
             base,
             "playback/rate",
@@ -757,15 +990,7 @@ fn main() -> Result<()> {
 }
 
 fn job_state_label(state: &JobState) -> &'static str {
-    match state {
-        JobState::Queued => "queued",
-        JobState::Synthesizing => "synthesizing",
-        JobState::Playing => "playing",
-        JobState::Paused => "paused",
-        JobState::Completed => "completed",
-        JobState::Failed => "failed",
-        JobState::Cancelled => "cancelled",
-    }
+    format::job_state_label(state)
 }
 
 fn sleep_interruptible(total: Duration) -> bool {
@@ -819,7 +1044,11 @@ fn wait_for_job(client: &Client, base: &str, id: Uuid, json: bool) -> Result<Spe
                     .unwrap_or_else(|| "speech synthesis failed".into());
                 bail!("{detail}");
             }
-            JobState::Queued | JobState::Synthesizing | JobState::Playing | JobState::Paused => {
+            JobState::AwaitingConfirmation
+            | JobState::Queued
+            | JobState::Synthesizing
+            | JobState::Playing
+            | JobState::Paused => {
                 sleep_interruptible(Duration::from_millis(350));
             }
         }
@@ -860,6 +1089,7 @@ fn normalized_args() -> Vec<String> {
 fn normalize_args(mut args: Vec<String>) -> Vec<String> {
     let known = [
         "speak",
+        "service",
         "status",
         "jobs",
         "models",
@@ -922,13 +1152,6 @@ fn parse_job_response(response: reqwest::blocking::Response) -> Result<SpeechJob
     serde_json::from_value(value).context("service returned invalid speech job JSON")
 }
 
-fn get_and_print(base: &str, resource: &str) -> Result<()> {
-    let response = authorized(Client::new().get(format!("{base}/{resource}")))?
-        .send()
-        .context("cannot connect to sayIt service")?;
-    print_response(response)
-}
-
 fn get_json(base: &str, resource: &str) -> Result<serde_json::Value> {
     let response = authorized(Client::new().get(format!("{base}/{resource}")))?
         .send()
@@ -967,12 +1190,6 @@ fn delete_and_print(base: &str, resource: &str) -> Result<()> {
     if !text.is_empty() {
         println!("{text}");
     }
-    Ok(())
-}
-
-fn print_response(response: reqwest::blocking::Response) -> Result<()> {
-    let json: serde_json::Value = parse_json_response(response)?;
-    println!("{}", serde_json::to_string_pretty(&json)?);
     Ok(())
 }
 
@@ -1058,31 +1275,7 @@ fn load_api_token() -> Result<String> {
     {
         return Ok(token);
     }
-    let base = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-    } else {
-        std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(std::env::temp_dir)
-                    .join(".local/state")
-            })
-    };
-    let current = base.join("sayit");
-    let legacy = base.join(if cfg!(windows) {
-        "SayTheRest"
-    } else {
-        "say-the-rest"
-    });
-    let data_dir = if current.exists() || !legacy.exists() {
-        current
-    } else {
-        legacy
-    };
+    let data_dir = service_control::default_data_dir();
     std::fs::read_to_string(data_dir.join("api-token"))
         .map(|token| token.trim().to_owned())
         .context("cannot read the local service token; start the service first or pass --token")
@@ -1139,9 +1332,16 @@ mod tests {
                 "Paragraph one.\nParagraph two.",
                 "--random-voice-per-paragraph",
             ],
+            &["sayit", "service", "start"],
+            &["sayit", "service", "stop"],
+            &["sayit", "service", "restart", "--json"],
+            &["sayit", "service", "status", "--json"],
             &["sayit", "status"],
+            &["sayit", "status", "--json"],
             &["sayit", "jobs"],
+            &["sayit", "jobs", "--json"],
             &["sayit", "models"],
+            &["sayit", "models", "--json"],
             &["sayit", "models", "install", "piper-en-us-lessac-medium"],
             &[
                 "sayit",
@@ -1169,6 +1369,8 @@ mod tests {
                 "pytorch",
             ],
             &["sayit", "voices"],
+            &["sayit", "voices", "--model", "phonon-31m-en"],
+            &["sayit", "voices", "--model", "phonon-31m-en", "--json"],
             &[
                 "sayit",
                 "voices",
@@ -1187,6 +1389,8 @@ mod tests {
                 "The corrected reference transcript.",
             ],
             &["sayit", "history"],
+            &["sayit", "history", "--json", "--limit", "10"],
+            &["sayit", "history", "clear"],
             &["sayit", "pause"],
             &["sayit", "resume"],
             &["sayit", "stop"],
@@ -1383,5 +1587,104 @@ mod tests {
         assert!(
             resolve_voice_profile_from_list("Missing", None, None, &profiles).is_err()
         );
+    }
+
+    #[test]
+    fn service_subcommand_normalization_and_protocol_mismatch_diagnostics() {
+        let svc = normalize_args(vec![
+            "sayit".into(),
+            "service".into(),
+            "status".into(),
+            "--json".into(),
+        ]);
+        assert_eq!(svc, vec!["sayit", "service", "status", "--json"]);
+
+        let ok_health = sayit_protocol::Health {
+            status: "ok".into(),
+            protocol_version: sayit_protocol::PROTOCOL_VERSION,
+            service_version: "0.3.0".into(),
+            http_api_enabled: true,
+            http_api_port: 55391,
+        };
+        assert!(service_control::check_protocol_compatibility(&ok_health).is_ok());
+
+        let mismatch_health = sayit_protocol::Health {
+            protocol_version: sayit_protocol::PROTOCOL_VERSION + 1,
+            service_version: "0.9.0".into(),
+            ..ok_health
+        };
+        let err = service_control::check_protocol_compatibility(&mismatch_health)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("protocol version mismatch"));
+        assert!(err.contains("0.9.0"));
+        assert!(err.contains("sayit service restart"));
+    }
+
+    #[test]
+    fn tabular_formatters_render_aligned_models_voices_and_history() {
+        let model = ModelDescriptor {
+            inference_backend: None,
+            weight_precision: None,
+            inference_device: None,
+            id: "phonon-31m-en".into(),
+            name: "Phonon 31M".into(),
+            languages: vec!["en-US".into()],
+            selected_language: None,
+            size_bytes: 52_428_800,
+            license: "Apache-2.0".into(),
+            license_url: "https://example.com".into(),
+            installed: true,
+            update_available: false,
+            resident: true,
+            selected: true,
+            requires_voice_profile: false,
+            capabilities: sayit_protocol::ModelCapabilities {
+                random_voice_sampling: false,
+                voice_generation_tuning: false,
+                voice_discovery: false,
+                language_selection: false,
+                voice_file_import: true,
+                preset_voices: true,
+                voice_cloning: false,
+                voice_description: false,
+                streaming: true,
+                long_form: true,
+            },
+            download: None,
+            quality_note: "Fast".into(),
+            speed_note: "Real-time".into(),
+            benchmark: None,
+            recommended: true,
+            supports_native_speaking_pace: false,
+            preset_voices: vec![sayit_protocol::ModelPresetVoice {
+                id: "zoey".into(),
+                name: "Zoey".into(),
+                language: "en-US".into(),
+                selected: true,
+                license: None,
+                license_url: None,
+                attribution: None,
+            }],
+        };
+        let models_table = format::format_models_table(std::slice::from_ref(&model));
+        assert!(models_table.contains("ID"));
+        assert!(models_table.contains("phonon-31m-en"));
+        assert!(models_table.contains("selected (loaded)"));
+        assert!(models_table.contains("50 MB"));
+
+        let voices_table = format::format_voices_table(
+            Some("phonon-31m-en"),
+            &model.preset_voices,
+            &[],
+            None,
+        );
+        assert!(voices_table.contains("KIND"));
+        assert!(voices_table.contains("preset"));
+        assert!(voices_table.contains("Zoey"));
+        assert!(voices_table.contains("yes"));
+
+        let history_table = format::format_history_table(&[]);
+        assert_eq!(history_table, "No history.\n");
     }
 }
